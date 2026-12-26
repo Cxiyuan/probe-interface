@@ -390,13 +390,18 @@
       4. S3 `GET /rules` 用 FastAPI `Query` 声明 `id/src_ip/dst_ip/dst_port/proto`
          （可选、`string|null`），OpenAPI 出现 `parameters`；过滤/透传/丢弃未声明键的
          语义不变。
-      5. 测试：`test_settings_api.py` +5（开关组合/开关关闭/缺字段/超时/死 socket），
+      5. 测试：`test_settings_api.py` +4（开关组合/开关关闭/缺字段/超时/死 socket，
+         其中 socket 开关用例替换了原「socket 在就 available」那一条），
          `test_journal_stream.py` +1（退出码超时错误帧）、`test_probe_client.py` 改1 加2
          （数组/标量/对象三种形状）、`test_contract.py` +1（rules query parameters）；
          `tests/fake_helper.py` 的 `version` 默认结果补上两个开关字段。
       文档：AC-107 改写为「W36 升级，见 AC-109」+ 新增 AC-109..AC-112，
       FEATURES（设置页能力矩阵/日志 SSE 降级/离线态/规则 query）与 UI.md 能力门禁同步。
-      CI：待填（ruff/mypy/compileall/`--check`/pytest）。
+      486 passed / 94.93%（基线 478 @ `b4ba773`，本轮 +8），ruff/mypy/compileall/`--check`
+      全过，run 52004602042（push）/ 52004636736（PR），head `22afc5d`，PR #138。
+      `ui` workflow：`ui-ci`/`ui-real-bff` 绿，`openapi-contract` 已知红（只差
+      `list_rules_api_ui_v1_rules_get.query` 从 `never` 飘成五个可选参数 + 伴随的 422 声明；
+      本 PR 不改 `ui/`，由下一个 UI PR 随 `npm run sync:openapi` 同步）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

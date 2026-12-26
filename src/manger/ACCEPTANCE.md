@@ -13,18 +13,23 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- **当前（W31 QA S1/S2/S3，PR #132，代码 head `b4ba773`，2026-12-26）**：478 个测试通过
-  （+4，S1 round-trip），总覆盖率 94.71%（2857 行 / 151 未覆盖；门禁 65%）。证据：run
-  51941159083（push）与 51941164310（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。
-  本批：S1 导出→导入 round-trip（AC-108：`import` 接受并剥离
-  `id/created_at/updated_at`）、S2 非 JSON 200 fail-closed（AC-98 改写，8 条已登记端点均要求
-  JSON）、日志流读错误帧（AC-106）、capabilities 按 helper socket 动态（AC-107）。
-  `ui` workflow：`ui-ci` 与 **`openapi-contract` 绿**（BFF schema 未变），`ui-real-bff` 的
-  「无 helper」用例 **已知红**——它仍期待配置编辑器可编辑，而 `edit_config.available=false` 时
-  UI 按能力表置只读（见 `UI.md` 能力门禁；本 PR 按纪律不改 `ui/`，由下一个 UI PR 同步
-  `ui/e2e-real/real-bff.spec.ts`）。
-- 上一批（W31 QA S2/S3，head `3fce713`）：474 个测试 / 94.71%，run 51938140514（push）/
-  51938169956（PR）；再上一批（W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run
+- **当前（W36 QA S2/S3，PR #138，代码 head `22afc5d`，2026-12-26）**：486 个测试通过
+  （+8：能力矩阵开关/超时/死 socket、流退出码超时、上游对象形状、规则 query），总覆盖率
+  94.93%（2898 行 / 147 未覆盖；门禁 65%）。证据：run 52004602042（push）与
+  52004636736（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。
+  本批：S2 能力矩阵再推进一层——`GET /settings` 调 helper `version`（短超时）取 W35 的
+  `apply_enabled`/`restart_enabled`（AC-109，改写 AC-107）；S3 日志流退出码超时也发
+  `event: error`（AC-110）、`safe_get` 只接受 JSON 对象（AC-111）、`GET /rules` 的五个过滤
+  参数进 OpenAPI `parameters`（AC-112）。
+  `ui` workflow：`ui-ci` 与 `ui-real-bff` 绿；**`openapi-contract` 已知红**——只有
+  `schema.d.ts` 的 `list_rules_api_ui_v1_rules_get.query` 从 `never` 飘成
+  `{id?,src_ip?,dst_ip?,dst_port?,proto?}`（+ 随之出现的 422 声明），本 PR 按纪律不改
+  `ui/`，由下一个 UI PR 随 `npm run sync:openapi` 同步。
+- 上一批（W31 QA S1/S2/S3，PR #132，head `b4ba773`）：478 个测试 / 94.71%，run
+  51941159083（push）/ 51941164310（PR）；W31 的 `openapi-contract` 当时绿，`ui-real-bff`
+  的「无 helper」用例那时已知红，本批已随 UI 同步转绿。再上一批（W31 QA S2/S3，head
+  `3fce713`）：474 个测试 / 94.71%，run 51938140514（push）/ 51938169956（PR）；再上一批
+  （W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run
   51917867132（push）/ 51917871997（PR）；W30 只改 `ui/`，`manger` 计数不变。再上一批：
   W25（PR #122，head `ca31e25`）：413 个测试，总覆盖率 94.30%（2718 行 / 155 未覆盖）。
   `manger/routes/config.py`（165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，

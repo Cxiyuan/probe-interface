@@ -117,7 +117,14 @@ DNS 数值字段归一化说明：
 | `id.orig_h` / `id.orig_p` | `src_endpoint.ip` / `.port` | |
 | `id.resp_h` / `id.resp_p` | `dst_endpoint.ip` / `.port` | |
 | 无 `proto` | `connection_info.protocol_num = 6` | TLS 固定 TCP |
-| 其余（`curve`、`resumed`、`established` 等） | payload `unmapped.<原名>` | fixture 中为 `curve`、`resumed`、`established` |
+| 其余（`curve`、`resumed`、`established`、`cert_chain_fps` 等） | payload `unmapped.<原名>` | fixture 中为 `curve`、`resumed`、`established`；`cert_chain_fps` 原样保留 |
+
+> 字段可见性（P0-5 实测口径）：`subject`/`issuer`/`cert_chain_fps` 只在 TLS <= 1.2
+> 的 ssl 记录中出现；TLS 1.3 的 Certificate 已加密，三者缺失。`cert_chain_fps`
+> 是按证书链顺序排列的 SHA256 指纹数组，v1 不拆分、不删除，默认随
+> raw/`payload.unmapped` 原样保留。SHA1 指纹只来自 nDPI（P1-3），
+> SAN/serial/notBefore/notAfter/x509 fingerprint 只在 x509.log（P1-1），
+> 均不并入 ssl.log。
 
 ## 6. Zeek `files.log` → Network Activity + `probe.file.*`（4001 / 400100）
 

@@ -13,10 +13,11 @@ One process, run as root on a Linux CI runner, wires up:
 
 The scenes assert the flow filter, bidirectional copy, fragment buffering,
 malformed rejection, fan-out to Zeek (live veth) and Suricata (spool handoff
-pcap), spool rotation/eviction/restart/degradation, and the connector envelope
-contract. Failure is reported through the exit code; no assertion is guarded
-by ``|| true``. The FEAT-06b capture-stop behavior is explicitly skipped while
-the feature branch is not merged.
+pcap), spool rotation/eviction/restart/degradation, the connector envelope
+contract, and the FEAT-06b business stop/resume on a fresh connector control
+state C (capture/flow/spool/feeds stop without caching, then resume on fresh
+A). Failure is reported through the exit code; no assertion is guarded by
+``|| true``.
 """
 
 from __future__ import annotations
@@ -61,6 +62,26 @@ FRAG_SPORT = 40002
 ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 ZEEK_TOPIC = "probe.zeek.v1"
 ALERT_TOPIC = "probe.suricata.alert.v1"
+
+# The blocking gate must produce exactly these passing results (13 pass, 0 skip).
+# ``main`` contributes four entries; every other scene contributes one. A scene
+# that silently returns without recording its result must fail the run instead
+# of shrinking the summary.
+EXPECTED_SCENARIO_RESULTS = frozenset({
+    "main_filter_fanout_connector",
+    "connector_kafka_control_state",
+    "dispatch_peer_down_and_recover",
+    "slow_reader_no_backpressure",
+    "kafka_unreachable_capture_stop",
+    "spool_disk_low_degradation",
+    "spool_write_error_and_recovery",
+    "spool_unavailable_degradation",
+    "handoff_unavailable_degradation",
+    "spool_restart_partial_cleanup",
+    "spool_rotation_budget_eviction",
+    "spool_retention_eviction_handoff",
+    "spool_queue_budget_drops",
+})
 
 
 class Failure(RuntimeError):
@@ -258,12 +279,16 @@ class Results:
         if evidence is not None:
             log("       " + json.dumps(evidence, sort_keys=True))
 
-    def summary(self, duration_s: float, pending: list[str]) -> dict:
+    def summary(self, duration_s: float) -> dict:
+        counts = {"pass": 0, "fail": 0, "skip": 0}
+        for entry in self.entries:
+            counts[entry["status"]] += 1
         return {
             "ok": not self.failed,
             "duration_s": round(duration_s, 3),
+            "scenario_counts": counts,
             "scenarios": self.entries,
-            "skipped_pending": pending,
+            "skipped_pending": [],
         }
 
 
@@ -788,6 +813,10 @@ class Env:
                 "create_veth": True,
             },
             "spool": spool,
+            # The harness runs a stand-in Suricata consumer on the spool
+            # handoff, so declare the sidecar: health/modules.suricata then
+            # reports the real handoff feed state (active/stopped/degraded).
+            "suricata": {"enabled": True},
             "connector_state": {
                 "enabled": True,
                 "state_file": str(self.connector_state_file),
@@ -1059,6 +1088,49 @@ def wait_frame_keys(path: Path, low: int, high: int, expected: set[tuple[int, in
         ) from None
 
 
+def pcap_frame_keys(directory: Path, low: int, high: int) -> set[tuple[int, int]]:
+    """Frame keys of every complete ``spool-*.pcap`` file in a handoff dir.
+
+    Scenes outside ``main`` do not have the stand-in Suricata watching their
+    handoff directory, so they assert the feed directly: these are exactly the
+    hard-linked segments the sidecar consumes.
+    """
+    keys: set[tuple[int, int]] = set()
+    try:
+        names = sorted(entry.name for entry in directory.iterdir()
+                       if entry.name.startswith("spool-") and entry.name.endswith(".pcap"))
+    except FileNotFoundError:
+        return keys
+    for name in names:
+        for frame_bytes in iter_pcap(directory / name):
+            info = parse_frame(frame_bytes)
+            if info.get("kind") != "ipv4":
+                continue
+            ident = info.get("ip_id")
+            if isinstance(ident, int) and low <= ident <= high:
+                keys.add((ident, int(info.get("frag_off", 0))))
+    return keys
+
+
+def wait_pcap_frame_keys(directory: Path, low: int, high: int,
+                         expected: set[tuple[int, int]], description: str,
+                         timeout: float = 30.0) -> set[tuple[int, int]]:
+    def attempt() -> set[tuple[int, int]] | None:
+        found = pcap_frame_keys(directory, low, high)
+        return found if found == expected else None
+
+    try:
+        return wait_for(description, attempt, timeout=timeout)
+    except Failure as exc:
+        found = pcap_frame_keys(directory, low, high)
+        missing = sorted(expected - found)[:8]
+        extra = sorted(found - expected)[:8]
+        raise Failure(
+            f"{exc}; observed={len(found)} expected={len(expected)} "
+            f"missing={missing} extra={extra}"
+        ) from None
+
+
 def complete_segments(directory: Path) -> list[str]:
     try:
         return sorted(entry.name for entry in directory.iterdir()
@@ -1156,6 +1228,77 @@ def assert_spool_accounting(probe: Probe, spool_dir: Path, description: str,
     return wait_for(description, attempt, timeout=timeout)
 
 
+def assert_counters_frozen(probe: Probe, description: str,
+                           duration: float = 1.0) -> dict:
+    """Fail if the data-plane counters move during a bounded window.
+
+    A negative assertion ("stopped business must not capture/spool/send") has
+    no event to wait for. The caller first observes the business state that is
+    supposed to freeze the data plane, then this samples the counters over a
+    short monotonic window and fails on the first change. The window is not a
+    race against an expected event: it only proves quiescence.
+    """
+    def snapshot() -> dict:
+        stats = probe.stats()
+        snap = {name: stats_counter(stats, name) for name in
+                ("captured", "matched", "filtered_out", "accepted",
+                 "queue_drops", "all_down_drops")}
+        snap["sent"] = stats_counter(stats, "engines", 0, "sent")
+        snap["send_errors"] = stats_counter(stats, "engines", 0, "send_errors")
+        spool = stats.get("spool", {})
+        for name in ("frames_written", "bytes_written", "queue_drops",
+                     "degraded_drops", "segments_completed"):
+            snap["spool_" + name] = int(spool.get(name, 0))
+        return snap
+
+    base = snapshot()
+    deadline = time.monotonic() + duration
+    while True:
+        current = snapshot()
+        changed = {name: [base[name], current[name]]
+                   for name in base if current[name] != base[name]}
+        check(not changed, f"{description}: counters changed: {changed}")
+        if time.monotonic() >= deadline:
+            return base
+        time.sleep(0.05)
+
+
+def warm_capture(env: Env, probe: Probe, sport: int, ident: int, label: str,
+                 timeout: float = 10.0) -> dict:
+    """Send one unmeasured frame until a reopened capture path sees it.
+
+    ``Env.prime_capture`` covers the initial probe start; a FEAT-06b business
+    stop/start closes and reopens the capture device, so the first frame after
+    resume needs the same treatment. The frame matches the scene rule but uses
+    a source port and IP ID outside every asserted range. The number of sends
+    is returned so the caller can bound the captured delta exactly.
+    """
+    frame = build_udp_frame(CLIENT_IP, SERVER_IP, sport, SERVER_PORT, ident,
+                            f"warm:{label}")
+    base = probe.stats()
+    sends = 0
+
+    def attempt() -> bool:
+        nonlocal sends
+        stats = probe.stats()
+        if (stats_counter(stats, "matched") - stats_counter(base, "matched")) >= 1:
+            return True
+        if (stats_counter(stats, "captured") - stats_counter(base, "captured")) < 1:
+            env.send([frame])
+            sends += 1
+        return False
+
+    wait_for(f"{label} warm-up frame to reach the filter", attempt, timeout=timeout)
+    stats = probe.stats()
+    return {
+        "sent": sends,
+        "captured_delta": (stats_counter(stats, "captured")
+                           - stats_counter(base, "captured")),
+        "matched_delta": (stats_counter(stats, "matched")
+                          - stats_counter(base, "matched")),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Handoff monitor (eviction lifecycle evidence)
 # ---------------------------------------------------------------------------
@@ -1176,6 +1319,10 @@ class HandoffMonitor:
       * every observed orphan ready link is gone at final;
       * at final no ready link without its spool segment remains.
 
+    The final snapshot itself double-reads both directories (see ``_sample``):
+    a rotation that lands between the spool read and the handoff read must not
+    be reported as a final orphan.
+
     The old link-first order also satisfies these invariants, so the same
     harness works on main before #109 merges and on #109's spool-first code.
     """
@@ -1195,6 +1342,7 @@ class HandoffMonitor:
         self.last_ready: set[str] = set()
         self.final_spool: set[str] = set()
         self.final_ready: set[str] = set()
+        self.final_orphans: set[str] = set()
         self.stopped = False
 
     def start(self) -> None:
@@ -1219,13 +1367,23 @@ class HandoffMonitor:
         ready = set(complete_segments(self.handoff_dir))
         self.partial_visible.update(partial_segments(self.handoff_dir))
         if final:
-            self.final_spool = spool
-            self.final_ready = ready
+            # The two directories are read one after the other. A rotation can
+            # land in between: the spool snapshot misses a segment that the
+            # handoff snapshot already sees (false orphan), or a spool-first
+            # eviction is only half observed. Re-read both directories and
+            # only trust a name as "final" when both snapshots agree; a ready
+            # link is a final orphan only when it is orphaned in both
+            # snapshots.
+            spool_again = set(complete_segments(self.spool_dir))
+            ready_again = set(complete_segments(self.handoff_dir))
+            self.final_spool = spool_again
+            self.final_ready = ready & ready_again
+            self.final_orphans = (ready & ready_again) - (spool | spool_again)
             # Include the final snapshot in the "seen" evidence: a segment can
             # be completed by a rotation that lands between the last periodic
             # sample and the final one, and the evidence must not look vacuous.
-            self.spool_seen.update(spool)
-            self.ready_seen.update(ready)
+            self.spool_seen.update(spool | spool_again)
+            self.ready_seen.update(ready | ready_again)
             return
         self.spool_seen.update(spool)
         self.ready_seen.update(ready)
@@ -1250,7 +1408,7 @@ class HandoffMonitor:
         problems: list[str] = []
         if self.partial_visible:
             problems.append(f".part visible in handoff: {sorted(self.partial_visible)[:5]}")
-        final_orphans = self.final_ready - self.final_spool
+        final_orphans = self.final_orphans
         if final_orphans:
             problems.append(
                 f"ready links without spool segment at final: {sorted(final_orphans)[:5]}")
@@ -1607,9 +1765,11 @@ def scenario_kafka_control(env: Env, probe: Probe) -> dict:
                             timeout=15.0)
         status, _ = http_request(probe.api_port, "/api/v1/stats")
         check(status == 200, "probe stats must stay HTTP 200 while Kafka is unreachable")
-        # FEAT-06b 未合并时 capture 应保持 running；合并后动作会变。这里只记录观测值，
-        # 不把某一侧行为写成断言，真正的 stop/resume 断言留在显式 SKIP 场景。
-        capture_state = health_c.get("modules", {}).get("capture", {}).get("state")
+        # This quick A -> C -> A toggle only proves the control-state plumbing.
+        # The full FEAT-06b stop/resume assertions live in
+        # scenario_kafka_unreachable_capture_stop.
+        capture_state = (health_c.get("modules", {}).get("capture", {})
+                         .get("runtime_state"))
     finally:
         try:
             env.connector_probe_file.unlink()
@@ -1618,15 +1778,23 @@ def scenario_kafka_control(env: Env, probe: Probe) -> dict:
 
     def probe_sees_a() -> dict | None:
         health = probe.health()
-        kafka = health.get("modules", {}).get("kafka", {})
-        connector = health.get("modules", {}).get("connector", {})
-        if kafka.get("business") == "running" and connector.get("state") == "A":
+        modules = health.get("modules", {})
+        kafka = modules.get("kafka", {})
+        connector = modules.get("connector", {})
+        business = health.get("business", {})
+        if (kafka.get("business") == "running" and connector.get("state") == "A"
+                and business.get("state") == "running"
+                and modules.get("capture", {}).get("runtime_state") == "running"
+                and modules.get("spool", {}).get("running") is True):
             return health
         return None
 
-    wait_for("probe health to observe connector state A", probe_sees_a, timeout=15.0)
+    wait_for("probe business to resume after connector state A", probe_sees_a, timeout=20.0)
     wait_for("connector control state A",
              lambda: read_json(env.connector_state_file).get("state") == "A", timeout=15.0)
+    # The business resume reopened the capture device; warm it before the next
+    # scene measures a clean captured delta.
+    warm_evidence = warm_capture(env, probe, 49990, 12990, "kafka control resume")
     status, _ = http_request(probe.api_port, "/api/v1/health")
     check(status == 200, "probe health must stay HTTP 200 after Kafka recovers")
     return {
@@ -1634,9 +1802,318 @@ def scenario_kafka_control(env: Env, probe: Probe) -> dict:
         "api_status_during_c": 200,
         "probe_connector_state_c": health_c.get("modules", {}).get("connector", {}).get("state"),
         "probe_kafka_business_c": health_c.get("modules", {}).get("kafka", {}).get("business"),
-        "probe_capture_state_during_c": capture_state,
-        "capture_stop_pending": "FEAT-06b",
+        "probe_capture_runtime_state_c": capture_state,
+        "resume_warmup": warm_evidence,
     }
+
+
+def scenario_kafka_unreachable_capture_stop(env: Env) -> None:
+    """FEAT-06b: fresh C stops the whole business plane; fresh A resumes it.
+
+    ``scenario_kafka_control`` only exercises the A -> C -> A control-state
+    plumbing. This scene asserts the data plane: capture/flow runtime, the
+    spool (finalize, no new writes), the Zeek veth feed and the Suricata
+    handoff feed all stop; the probe/connector endpoints keep answering 200
+    with ``business.state=stopped``; frames injected while stopped are neither
+    captured nor cached for replay; a fresh A restarts spool + capture and the
+    pipeline delivers every post-resume frame.
+    """
+    scene = "kafka_stop"
+    scene_dir = env.run_dir / scene
+    spool_dir = scene_dir / "spool"
+    handoff_dir = scene_dir / "handoff"
+    spool = env.spool_config(spool_dir, handoff=True, max_bytes=64 << 20,
+                             segment_bytes=65536, segment_interval_ms=200,
+                             retention_ms=600000, recovery_interval_ms=100)
+    probe = env.start_probe(scene, spool)
+    env.add_rule(probe)
+
+    baseline_ids = list(range(12000, 12060))
+    baseline_frames = [
+        build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, ident,
+                        f"kafka-base:{ident}", payload_size=256)
+        for ident in baseline_ids
+    ]
+    base = probe.stats()
+    env.send(baseline_frames, pacing_s=0.001)
+    wait_for(
+        "all 60 pre-stop frames captured",
+        lambda: stats_counter(probe.stats(), "captured")
+        - stats_counter(base, "captured") >= 60,
+        timeout=20.0,
+    )
+    wait_frame_keys(env.zeek_frames, 12000, 12059, keys_for(12000, 60),
+                    "Zeek to receive every pre-stop frame")
+    wait_pcap_frame_keys(handoff_dir, 12000, 12059, keys_for(12000, 60),
+                         "Suricata handoff links to contain every pre-stop frame")
+    pre_stop_links = assert_handoff_links(spool_dir, handoff_dir,
+                                          settle_timeout=10.0)
+    check(pre_stop_links["segments"] > 0,
+          "pre-stop handoff link assertion is vacuous (no complete segment)")
+
+    c_ids = list(range(12100, 12200))
+    recovery_ids = list(range(12200, 12300))
+    stop_evidence: dict = {}
+    api_status: dict = {}
+    stop_base: dict = {}
+    stop_segments: set[str] = set()
+    try:
+        atomic_write(env.connector_probe_file, "down\n")
+        wait_for("connector control state C",
+                 lambda: read_json(env.connector_state_file).get("state") == "C",
+                 timeout=15.0)
+
+        def stopped_health() -> dict | None:
+            health = probe.health()
+            business = health.get("business", {})
+            modules = health.get("modules", {})
+            spool_health = modules.get("spool", {})
+            connector = modules.get("connector", {})
+            kafka = modules.get("kafka", {})
+            if (business.get("state") == "stopped"
+                    and business.get("reason") == "kafka_unavailable"
+                    and business.get("control_enabled") is True
+                    and business.get("last_error") is None
+                    and modules.get("capture", {}).get("runtime_state") == "stopped"
+                    and modules.get("flow", {}).get("runtime_state") == "stopped"
+                    and spool_health.get("state") == "stopped"
+                    and spool_health.get("running") is False
+                    and spool_health.get("enabled") is True
+                    and modules.get("suricata", {}).get("state") == "stopped"
+                    and connector.get("state") == "C"
+                    and connector.get("stale") is False
+                    and kafka.get("state") == "unavailable"
+                    and kafka.get("business") == "stopped"):
+                return health
+            return None
+
+        health_stopped = wait_for("probe business plane to stop on fresh C",
+                                  stopped_health, timeout=20.0)
+        check(not partial_segments(spool_dir),
+              "business stop must finalize (and rename) the active spool .part")
+        stop_links = assert_handoff_links(spool_dir, handoff_dir,
+                                          settle_timeout=10.0)
+        stop_accounting = assert_spool_accounting(
+            probe, spool_dir,
+            "spool used_bytes to match the finalized files after the stop")
+        stop_segments = set(complete_segments(spool_dir))
+
+        for key, label, status in (
+            ("probe_health", "probe health", http_request(
+                probe.api_port, "/api/v1/health")[0]),
+            ("probe_stats", "probe stats", http_request(
+                probe.api_port, "/api/v1/stats")[0]),
+            ("probe_filters", "probe filters", http_request(
+                probe.api_port, "/api/v1/filters")[0]),
+            ("connector_healthz", "connector healthz", http_request(
+                env.connector_health_port, "/healthz")[0]),
+        ):
+            api_status[key] = status
+            check(status == 200,
+                  f"{label} returned HTTP {status} while Kafka is unreachable")
+        stats_body = json.loads(http_request(probe.api_port, "/api/v1/stats")[1])
+        check(stats_body.get("business", {}).get("state") == "stopped",
+              "stats business.state must be stopped while Kafka is unreachable")
+        check(stats_body.get("spool", {}).get("state") == "stopped",
+              "stats spool.state must be stopped while business is stopped")
+
+        stop_base = probe.stats()
+        spool_names_before = sorted(entry.name for entry in spool_dir.iterdir())
+        handoff_names_before = sorted(entry.name for entry in handoff_dir.iterdir())
+        c_frames = [
+            build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, ident,
+                            f"kafka-c:{ident}", payload_size=256)
+            for ident in c_ids
+        ]
+        env.send(c_frames, pacing_s=0.001)
+        frozen = assert_counters_frozen(
+            probe,
+            "stopped business: C-phase frames must not be captured or spooled",
+            duration=1.0)
+        check(sorted(entry.name for entry in spool_dir.iterdir()) == spool_names_before,
+              "C-phase frames created a spool file while business was stopped")
+        check(sorted(entry.name for entry in handoff_dir.iterdir())
+              == handoff_names_before,
+              "C-phase frames created a handoff link while business was stopped")
+        check(not frame_keys(env.zeek_frames, c_ids[0], c_ids[-1]),
+              "C-phase frames reached the Zeek veth feed while business was stopped")
+        check(not pcap_frame_keys(handoff_dir, c_ids[0], c_ids[-1]),
+              "C-phase frames reached the Suricata handoff while business was stopped")
+        check(probe.health().get("business", {}).get("state") == "stopped",
+              "business left the stopped state during the C-phase burst")
+        stop_evidence = {
+            "business": health_stopped.get("business"),
+            "capture_runtime_state": health_stopped["modules"]["capture"].get(
+                "runtime_state"),
+            "flow_runtime_state": health_stopped["modules"]["flow"].get("runtime_state"),
+            "spool_state": health_stopped["modules"]["spool"].get("state"),
+            "spool_running": health_stopped["modules"]["spool"].get("running"),
+            "suricata_state": health_stopped["modules"]["suricata"].get("state"),
+            "zeek_state": health_stopped["modules"]["zeek"].get("state"),
+            "connector_state": health_stopped["modules"]["connector"].get("state"),
+            "connector_stale": health_stopped["modules"]["connector"].get("stale"),
+            "kafka": health_stopped["modules"]["kafka"],
+            "finalized_segments": len(stop_segments),
+            "finalized_links": stop_links,
+            "accounting": stop_accounting,
+            "c_phase_frames": len(c_frames),
+            "frozen_counters": frozen,
+        }
+    finally:
+        try:
+            env.connector_probe_file.unlink()
+        except FileNotFoundError:
+            pass
+
+    def running_health() -> dict | None:
+        health = probe.health()
+        business = health.get("business", {})
+        modules = health.get("modules", {})
+        spool_health = modules.get("spool", {})
+        if (business.get("state") == "running"
+                and business.get("reason") is None
+                and business.get("last_error") is None
+                and modules.get("capture", {}).get("runtime_state") == "running"
+                and modules.get("flow", {}).get("runtime_state") == "running"
+                and spool_health.get("state") == "normal"
+                and spool_health.get("running") is True
+                and modules.get("zeek", {}).get("state") == "available"
+                and modules.get("connector", {}).get("state") == "A"
+                and modules.get("connector", {}).get("stale") is False
+                and modules.get("kafka", {}).get("business") == "running"):
+            return health
+        return None
+
+    health_running = wait_for("probe business plane to resume on fresh A",
+                              running_health, timeout=25.0)
+    suricata_state = health_running["modules"].get("suricata", {}).get("state")
+    check(suricata_state == "active",
+          f"Suricata handoff feed must be active after resume, got {suricata_state!r}")
+
+    warm = warm_capture(env, probe, 49989, 12999, "kafka stop/resume")
+    resume_base = probe.stats()
+    recovery_frames = [
+        build_udp_frame(CLIENT_IP, SERVER_IP, CLIENT_SPORT, SERVER_PORT, ident,
+                        f"kafka-recover:{ident}", payload_size=256)
+        for ident in recovery_ids
+    ]
+    env.send(recovery_frames, pacing_s=0.001)
+    wait_for(
+        "all 100 post-resume frames captured",
+        lambda: stats_counter(probe.stats(), "captured")
+        - stats_counter(resume_base, "captured") >= 100,
+        timeout=20.0,
+    )
+    wait_frame_keys(env.zeek_frames, 12200, 12299, keys_for(12200, 100),
+                    "Zeek to receive every post-resume frame")
+    wait_pcap_frame_keys(handoff_dir, 12200, 12299, keys_for(12200, 100),
+                         "Suricata handoff links to contain every post-resume frame")
+
+    def recovery_finalized() -> bool:
+        found: set[int] = set()
+        for name in complete_segments(spool_dir):
+            for frame_bytes in iter_pcap(spool_dir / name):
+                info = parse_frame(frame_bytes)
+                if info.get("kind") == "ipv4" and isinstance(info.get("ip_id"), int):
+                    found.add(int(info["ip_id"]))
+        return set(recovery_ids) <= found
+
+    wait_for("spool to finalize every post-resume frame into a complete segment",
+             recovery_finalized, timeout=20.0)
+    # No measured traffic follows, so the idle rotation finalizes the active
+    # segment; reading only complete .pcap files avoids racing the writer.
+    wait_for("spool to finalize the post-resume active segment",
+             lambda: not partial_segments(spool_dir), timeout=20.0)
+    post_links = assert_handoff_links(spool_dir, handoff_dir, settle_timeout=10.0)
+    final_stats = probe.stats()
+    captured_delta = (stats_counter(final_stats, "captured")
+                      - stats_counter(stop_base, "captured"))
+    matched_delta = (stats_counter(final_stats, "matched")
+                     - stats_counter(stop_base, "matched"))
+    filtered_delta = (stats_counter(final_stats, "filtered_out")
+                      - stats_counter(stop_base, "filtered_out"))
+    # Frames injected while stopped must never be captured or replayed: the
+    # captured delta after the stop is exactly the post-resume sends (warm-up +
+    # 100 recovery frames), never more.
+    check(captured_delta >= 100,
+          f"captured delta after resume={captured_delta} < 100")
+    check(captured_delta <= warm["sent"] + 100,
+          f"captured delta after resume={captured_delta} exceeds the "
+          f"{warm['sent']} warm-up + 100 recovery sends; C-phase frames were "
+          "captured or replayed")
+    check(matched_delta <= warm["matched_delta"] + 100,
+          f"matched delta after resume={matched_delta} exceeds the post-resume "
+          "sends; C-phase frames were classified after resume")
+    check(filtered_delta == 0,
+          f"filtered_out moved by {filtered_delta} after the stop; stray frames "
+          "entered the filter")
+
+    spool_ids: set[int] = set()
+    for name in complete_segments(spool_dir):
+        for frame_bytes in iter_pcap(spool_dir / name):
+            info = parse_frame(frame_bytes)
+            if info.get("kind") == "ipv4" and isinstance(info.get("ip_id"), int):
+                spool_ids.add(int(info["ip_id"]))
+    leaked_c = sorted(set(c_ids) & spool_ids)
+    check(not leaked_c,
+          f"C-phase frames were cached and written to the spool after resume: "
+          f"{leaked_c[:8]}")
+    check(not frame_keys(env.zeek_frames, c_ids[0], c_ids[-1]),
+          "C-phase frames were replayed to the Zeek veth feed after resume")
+    check(not pcap_frame_keys(handoff_dir, c_ids[0], c_ids[-1]),
+          "C-phase frames were replayed to the Suricata handoff after resume")
+    check(set(baseline_ids) <= spool_ids,
+          "the stop/resume lost pre-stop spool data: "
+          f"{sorted(set(baseline_ids) - spool_ids)[:8]}")
+    check(set(recovery_ids) <= spool_ids,
+          "post-resume frames are missing from the spool: "
+          f"{sorted(set(recovery_ids) - spool_ids)[:8]}")
+    check(post_links["segments"] >= len(stop_segments),
+          "stop/resume evicted spool segments before retention")
+
+    env.results.add(
+        "kafka_unreachable_capture_stop",
+        "pass",
+        "fresh C stopped capture/flow runtime, the spool (finalized, no new writes) "
+        "and the Zeek/Suricata feeds while probe API, stats, filters and connector "
+        "healthz stayed HTTP 200 with business.state=stopped; 100 C-phase frames "
+        "were neither captured nor replayed; fresh A restarted spool + capture and "
+        "delivered every post-resume frame",
+        {
+            "transitions": ["A", "C", "A"],
+            "stopped": stop_evidence,
+            "api_status_during_c": api_status,
+            "c_phase": {
+                "frames": len(c_ids),
+                "captured": 0,
+                "spooled": 0,
+                "zeek_frames": 0,
+                "suricata_frames": 0,
+            },
+            "resumed": {
+                "business": health_running.get("business"),
+                "capture_runtime_state": health_running["modules"]["capture"].get(
+                    "runtime_state"),
+                "flow_runtime_state": health_running["modules"]["flow"].get(
+                    "runtime_state"),
+                "spool_state": health_running["modules"]["spool"].get("state"),
+                "spool_running": health_running["modules"]["spool"].get("running"),
+                "suricata_state": suricata_state,
+                "zeek_state": health_running["modules"]["zeek"].get("state"),
+                "warmup": warm,
+                "captured_delta": captured_delta,
+                "matched_delta": matched_delta,
+                "recovery_frames": len(recovery_frames),
+                "post_resume_links": post_links,
+            },
+            "no_replay": {
+                "c_ids_in_spool": leaked_c,
+                "c_ids_in_zeek": 0,
+                "c_ids_in_suricata": 0,
+            },
+        },
+    )
+    env.stop_probe()
 
 
 def scenario_peer_down(env: Env, probe: Probe) -> dict:
@@ -1744,15 +2221,29 @@ def scenario_slow_reader(env: Env, probe: Probe) -> dict:
     time.sleep(1.0)
     wait_for("dispatch to recover after the slow reader resumes",
              lambda: probe.engine_state() == "available", timeout=20.0)
+    # A slow reader must only delay the Zeek feed: every frame queued during
+    # the pause has to arrive once the reader drains, and a merely slow reader
+    # must not surface as a dispatch send error.
+    wait_frame_keys(env.zeek_frames, 3000, 4499, slow_expected,
+                    "stand-in Zeek to receive every slow-phase frame after resume",
+                    timeout=60.0)
+    final_received = len(frame_keys(env.zeek_frames, 3000, 4499))
+    check(final_received == 1500,
+          f"stand-in Zeek received {final_received}/1500 slow-phase frames after resume")
     health = probe.health()
     zeek = health.get("modules", {}).get("zeek", {})
+    send_errors = counter_packets(zeek.get("send_errors", {}))
+    check(send_errors == 0,
+          f"zeek send_errors={send_errors} != 0: a slow reader must not be counted "
+          "as a send error")
     result = {
         "injected": 1500,
         "captured": captured,
         "spool_frames": len(slow_expected),
-        "zeek_received": received,
+        "zeek_received_while_paused": received,
+        "zeek_received_final": final_received,
         "zeek_sent": counter_packets(zeek.get("sent", {})),
-        "zeek_send_errors": counter_packets(zeek.get("send_errors", {})),
+        "zeek_send_errors": send_errors,
         "zeek_unavailable_drops": counter_packets(zeek.get("unavailable_drops", {})),
     }
     return result
@@ -2248,7 +2739,8 @@ def scenario_eviction(env: Env) -> None:
         "pass",
         "retention_ms=3s: pre-eviction handoff links verified while running, then aged "
         "spool segments were removed and ready links cleaned; the 10ms monitor observed "
-        "spool removal and orphan cleanup; used_bytes matched on-disk bytes",
+        "spool removal and final consistency (no orphan ready link); "
+        "used_bytes matched on-disk bytes",
         {
             "segments_completed": retention.get("segments_completed"),
             "retention_segments": retention["evicted"]["retention_segments"],
@@ -2362,14 +2854,6 @@ def main(argv: list[str] | None = None) -> int:
     results = Results()
     cleanup = Cleanup()
     env: Env | None = None
-    pending = ["FEAT-06b: capture stop/resume when the connector reports Kafka unavailable"]
-    results.add(
-        "kafka_unreachable_capture_stop",
-        "skip",
-        "pending(FEAT-06b): main has no capture stop/resume on connector state C; the "
-        "control-state and HTTP API assertions run in scenario_kafka_control, the capture-stop "
-        "assertions are intentionally not faked",
-    )
     try:
         if os.geteuid() != 0:
             raise Failure("the harness must run as root (AF_PACKET, netns, tmpfs)")
@@ -2383,6 +2867,7 @@ def main(argv: list[str] | None = None) -> int:
 
         scenarios: list[tuple[str, Callable[[Env], None]]] = [
             ("main", scenario_main),
+            ("kafka_unreachable_capture_stop", scenario_kafka_unreachable_capture_stop),
             ("disk_low", scenario_disk_low),
             ("write_error", scenario_write_error),
             ("spool_unavailable", scenario_spool_unavailable),
@@ -2405,6 +2890,17 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 env.stop_probe()
                 time.sleep(0.1)
+        by_name = {entry["name"]: entry["status"] for entry in results.entries}
+        manifest_gaps = {name: by_name.get(name, "missing")
+                         for name in sorted(EXPECTED_SCENARIO_RESULTS)
+                         if by_name.get(name) != "pass"}
+        if manifest_gaps and not results.failed:
+            results.add(
+                "scenario_manifest",
+                "fail",
+                "blocking gate results are incomplete (expected 13 pass, 0 skip): "
+                f"{manifest_gaps}",
+            )
     except Failure as exc:
         results.add("setup", "fail", str(exc))
         if env is not None:
@@ -2432,7 +2928,7 @@ def main(argv: list[str] | None = None) -> int:
         cleanup.run()
 
     duration = time.monotonic() - started
-    summary = results.summary(duration, pending)
+    summary = results.summary(duration)
     summary["workdir"] = str(workdir)
     summary["suffix"] = env.suffix if env is not None else None
     summary["ci"] = {
@@ -2441,7 +2937,10 @@ def main(argv: list[str] | None = None) -> int:
         "runner_os": os.environ.get("RUNNER_OS"),
     }
     write_json(summary_path, summary)
+    counts = summary["scenario_counts"]
     log("")
+    log(f"scenario counts: {counts['pass']} pass, {counts['fail']} fail, "
+        f"{counts['skip']} skip")
     log(f"summary: {json.dumps(summary, sort_keys=True)}")
     if results.failed:
         log("RESULT: FAIL")

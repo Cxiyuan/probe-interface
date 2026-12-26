@@ -17,13 +17,18 @@ Scenarios:
      seconds); the five ndpi_* fields survive writer -> connector -> sink.
   4. Suricata alert path: a real EVE alert reaches the second topic, so both
      Kafka topics have valid envelopes.
-  5. Connector restart: a long-lived Zeek timer keeps producing records while
-     the connector is down; the bounded in-memory queue retains them and every
-     timer seq arrives after reconnect (duplicates are allowed by design).
-  6. KAFKA_UNAVAILABLE: the connector's mock probe file forces C; the writer
-     stops writing, audits event=kafka_unavailable / c_state_drop_new, nothing
-     new reaches Kafka, then recovers from the control state file and resumes
-     with a deliberate seq gap (no disk cache, SPK-04 deferred).
+  5. Connector restart (B): a long-lived Zeek timer keeps producing records
+     while the connector is down; the writer classifies B, persists the
+     records to the SPK-04 disk cache under /xbits and audits CLASSIFIED_B /
+     CACHE_STORED. After reconnect the committed segments are drained in
+     order (duplicates are allowed by design) and the cache directory is
+     empty again; every timer seq arrives with no gap.
+  6. KAFKA_UNAVAILABLE (C): the connector's mock probe file forces C; the
+     writer stops writing, audits event=kafka_unavailable /
+     c_state_drop_new, nothing new reaches Kafka and the disk cache is never
+     written (no new segment files, no CACHE_STORED/CACHE_DRAIN audits).
+     It then recovers from the control state file and resumes with a
+     deliberate seq gap (records dropped in C are not cached).
   7. notice.log stays on the ASCII writer: a real notice is raised by the
      timer script but is never attached to PROBE_UDS or published.
 
@@ -56,6 +61,12 @@ ALERT_TOPIC = "probe.suricata.alert.v1"
 PROBE_ID = "probe-writer-e2e"
 ROUTED_STREAMS = ("conn", "http", "dns", "ssl", "files")
 ROUTED_ASCII_LOGS = tuple(stream + ".log" for stream in ROUTED_STREAMS)
+# SPK-04 disk cache defaults used by the writer (the Zeek script does not
+# expose the cache options yet). The timer container gets /xbits mounted from
+# the run dir and the data-plane stream is "dns".
+CACHE_KAFKA_ROOT = "/xbits/data/cache/kafka-logs-push"
+TIMER_CACHE_DIR = CACHE_KAFKA_ROOT + "/zeek/dns"
+CACHE_KEY_CONTENTS = b"0123456789abcdef0123456789abcdef"
 NDPI_FIELDS = (
     "ndpi_master",
     "ndpi_app",
@@ -368,6 +379,22 @@ class Docker:
         # guarantees are covered by the pcap run and `zeek -N` above.
         timer_dir = os.path.join(self.root, "timer")
         os.makedirs(timer_dir, exist_ok=True)
+        # SPK-04: give the writer a KEK and a writable cache directory. The
+        # cache path defaults are compiled into the writer (the Zeek script
+        # does not expose them yet), so mount /xbits into the container. All
+        # paths are pre-created by the CI user: root inside the container
+        # creates only files, which keeps the run dir removable without root.
+        xbits_dir = os.path.join(self.root, "xbits")
+        key_dir = os.path.join(xbits_dir, "etc", "probe")
+        cache_dir = os.path.join(xbits_dir, "data", "cache", "kafka-logs-push",
+                                 "zeek", "dns")
+        os.makedirs(key_dir, exist_ok=True)
+        os.makedirs(cache_dir, exist_ok=True)
+        os.chmod(cache_dir, 0o700)
+        key_path = os.path.join(key_dir, "cache-key")
+        with open(key_path, "wb") as handle:
+            handle.write(CACHE_KEY_CONTENTS)
+        os.chmod(key_path, 0o600)
         self.run(
             [
                 "-d",
@@ -376,6 +403,7 @@ class Docker:
                 "--cap-add", "NET_RAW",
                 "--cap-add", "NET_ADMIN",
                 "-v", self.root + ":/work",
+                "-v", xbits_dir + ":/xbits",
                 "-w", "/work/timer",
                 "-e", "HOME=/work/home",
                 "--entrypoint", "zeek",
@@ -399,6 +427,19 @@ class Docker:
                 return
             time.sleep(0.1)
         raise E2EFailure(f"timer Zeek did not start; logs:\n{self.logs()}")
+
+    def cache_segments(self):
+        """Segment files in the timer writer's SPK-04 cache directory."""
+        result = subprocess.run(
+            ["docker", "exec", self.timer_name, "sh", "-c",
+             f"ls -1 {TIMER_CACHE_DIR} 2>/dev/null || true"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        return sorted(line.strip() for line in result.stdout.splitlines()
+                      if line.strip().startswith("seg-"))
 
     def running(self):
         result = subprocess.run(
@@ -736,8 +777,27 @@ def check_gap(seqs, context):
           f"got {unique[-20:]!r}")
 
 
+def check_first_occurrence_order(seqs, context):
+    """At-least-once allows duplicate deliveries, but the first time a seq is
+    seen must follow the original order (cache drain before new frames)."""
+    seen = set()
+    firsts = []
+    for seq in seqs:
+        if seq in seen:
+            continue
+        seen.add(seq)
+        firsts.append(seq)
+    check(firsts == sorted(firsts),
+          f"{context}: seqs delivered out of order on first delivery: "
+          f"{firsts[:20]!r}")
+
+
 def run_timer_scenarios(docker, connector, root, uid, gid):
     docker.start_timer(uid, gid)
+    docker.wait_log("event=CACHE_OPENED", 10.0,
+                    "writer SPK-04 cache open with the mounted KEK")
+    check(docker.cache_segments() == [],
+          f"fresh cache must be empty: {docker.cache_segments()!r}")
 
     wait_timer_seq(connector, 5)
     before_restart = timer_seqs(connector)
@@ -751,10 +811,14 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
           "PROBE_UDS must not attach to notice.log")
     log("notice stayed on ASCII notice.log; no PROBE_UDS notice stream")
 
-    # --- connector restart: bounded queue keeps records, no seq gap ---------
+    # --- connector restart (B): records persisted to the SPK-04 cache ------
     connector.stop()
     docker.wait_log("event=connector_stopping", 10.0,
                     "writer audit for CONNECTOR_STOPPING")
+    docker.wait_log("event=CLASSIFIED_B", 10.0,
+                    "writer B classification after the connector stop")
+    docker.wait_log("event=CACHE_STORED", 10.0,
+                    "writer audit for frames persisted to the disk cache")
     down_baseline = len(timer_seqs(connector))
     time.sleep(1.0)
     logs = docker.logs()
@@ -764,7 +828,11 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
     check(down_after == down_baseline,
           "connector down but mock Kafka sink changed: "
           f"{down_baseline} -> {down_after}")
-    log("connector down: writer kept queueing (connect_failed audited)")
+    wait_for(lambda: any(name.endswith(".seg") for name in docker.cache_segments()),
+             10.0, "committed cache segment while the connector was down")
+    segments_down = docker.cache_segments()
+    log(f"connector down: writer classified B and persisted records to "
+        f"{len(segments_down)} cache segment(s)")
 
     connector.start()
     deadline = time.time() + 25.0
@@ -774,18 +842,29 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
         time.sleep(0.1)
     check(len(timer_seqs(connector)) > down_after,
           "writer did not resume after the connector restart")
+    # The records produced while the connector was down are drained from the
+    # committed segments before/alongside new frames (duplicates allowed).
+    docker.wait_log("event=CACHE_DRAIN_START", 20.0,
+                    "writer cache drain start after reconnect")
+    docker.wait_log("event=CACHE_DRAIN_COMPLETE", 20.0,
+                    "writer cache drain completion after reconnect")
+    wait_for(lambda: not docker.cache_segments(), 20.0,
+             "cache segments deleted after the drain")
     # The timer ticks every 100 ms and the connector was down for >= 1 s, so
     # at least five records produced while it was down must be replayed from
-    # the bounded in-memory queue (exact counts are timing dependent). Wait
-    # for the replay to catch up instead of sampling the first record only.
+    # the cache (exact counts are timing dependent). Wait for the replay to
+    # catch up instead of sampling the first record only.
     wait_for(lambda: len(timer_seqs(connector)) >= down_after + 5, 10.0,
-             "replay of records queued while the connector was down")
+             "replay of records cached while the connector was down")
     after_restart = timer_seqs(connector)
     check_contiguous(after_restart, "connector restart")
+    check_first_occurrence_order(after_restart, "connector restart")
     log(f"connector restart recovered: {len(after_restart)} records, "
-        f"seq max={max(after_restart)}, seq contiguous")
+        f"seq max={max(after_restart)}, seq contiguous, cache drained")
 
-    # --- KAFKA_UNAVAILABLE: stop writing, audit, no cache, then recover ----
+    # --- KAFKA_UNAVAILABLE (C): stop writing, audit, never touch the cache -
+    cache_before_c = docker.cache_segments()
+    logs_before_c = docker.logs()
     with open(connector.probe_file, "w", encoding="utf-8") as handle:
         handle.write("down\n")
     connector.wait_state("C", timeout=15.0)
@@ -800,8 +879,18 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
     check(c_after == c_baseline,
           "writer published while Kafka was unavailable: "
           f"{c_baseline} -> {c_after}")
+    c_delta = docker.logs()[len(logs_before_c):]
+    check("event=CACHE_STORED" not in c_delta,
+          f"C appended to the disk cache; new logs:\n{c_delta[-2000:]}")
+    check("event=CACHE_DRAIN_START" not in c_delta,
+          f"C drained the disk cache; new logs:\n{c_delta[-2000:]}")
+    check("event=CLASSIFIED_B" not in c_delta,
+          f"C must not be classified as B; new logs:\n{c_delta[-2000:]}")
+    check(docker.cache_segments() == cache_before_c,
+          "C changed the cache directory: "
+          f"{cache_before_c!r} -> {docker.cache_segments()!r}")
     log("state C: writer dropped and audited new records, "
-        f"sink unchanged ({c_baseline})")
+        f"sink unchanged ({c_baseline}), disk cache untouched")
 
     os.remove(connector.probe_file)
     connector.wait_state("A", timeout=15.0)
@@ -816,8 +905,13 @@ def run_timer_scenarios(docker, connector, root, uid, gid):
              "a post-recovery tick exposing the C seq gap")
     recovered = timer_seqs(connector)
     check_gap(recovered, "KAFKA_UNAVAILABLE recovery")
+    # Leaving C always reconnects (the old data connection is gone); a tick
+    # produced in that short window may be cached and drained again, so wait
+    # for the cache to settle instead of sampling it once.
+    wait_for(lambda: not docker.cache_segments(), 15.0,
+             "cache empty after C recovery")
     log(f"state A recovered: {len(recovered)} records, "
-        f"seq gap retained (no disk cache), seq max={max(recovered)}")
+        f"seq gap retained (C never caches), seq max={max(recovered)}")
 
     # --- shutdown: final audit, notice never routed ------------------------
     logs = docker.stop_timer()
@@ -931,7 +1025,8 @@ def main():
         run_timer_scenarios(docker, connector, root, 0, 0)
 
         log("writer e2e OK: real Zeek -> PROBE_UDS -> connector -> mock Kafka, "
-            "nDPI preserved, reconnect recovered, C audited with no cache")
+            "nDPI preserved, B cached and drained in order, C audited with "
+            "no cache writes")
     except (E2EFailure, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         exit_code = 1
         print(f"writer e2e FAILED: {exc}", file=sys.stderr)

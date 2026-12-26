@@ -139,6 +139,110 @@ TEST_CASE(config_overrides_and_validation) {
     test::require(parsed.state_file.empty(), "empty state file must stay empty");
 }
 
+TEST_CASE(config_cache_defaults) {
+    probe::writer::UdsClientConfig config;
+    std::string error;
+    test::require(probe::writer::parse_client_config(valid_config(), "conn", config, error),
+                  "default config must parse: " + error);
+    test::require_eq(config.cache_enabled, true, "cache_enabled default");
+    test::require_eq(config.cache_root,
+                     std::string("/xbits/data/cache/kafka-logs-push"),
+                     "cache_root default");
+    test::require_eq(config.cache_key_file, std::string("/xbits/etc/probe/cache-key"),
+                     "cache_key_file default");
+    test::require_eq(config.cache_max_bytes, std::size_t{64U * 1024U * 1024U},
+                     "cache_max_bytes default");
+    test::require_eq(config.cache_segment_bytes, std::size_t{1024U * 1024U},
+                     "cache_segment_bytes default");
+    test::require_eq(config.cache_segment_events, std::size_t{4096},
+                     "cache_segment_events default");
+    test::require_eq(config.cache_min_free_bytes, std::size_t{64U * 1024U * 1024U},
+                     "cache_min_free_bytes default");
+    test::require_eq(config.state_max_age_ms, 3000, "state_max_age_ms default");
+    test::require_eq(config.cache_state_check_ms, 500, "cache_state_check_ms default");
+    test::require(config.cache_kek.empty(),
+                  "the test KEK seam must never be set from the filter config");
+}
+
+TEST_CASE(config_cache_overrides_and_validation) {
+    auto values = valid_config();
+    values["cache_enabled"] = "false";
+    values["cache_root"] = "/tmp/probe-cache/";
+    values["cache_key_file"] = "/tmp/probe-cache-key";
+    values["cache_max_bytes"] = "1048576";
+    values["cache_segment_bytes"] = "65536";
+    values["cache_segment_events"] = "16";
+    values["cache_min_free_bytes"] = "0";
+    values["state_max_age_ms"] = "50";
+    values["cache_state_check_ms"] = "10";
+
+    probe::writer::UdsClientConfig config;
+    std::string error;
+    test::require(probe::writer::parse_client_config(values, "conn", config, error),
+                  "cache overrides must parse: " + error);
+    test::require_eq(config.cache_enabled, false, "cache_enabled override");
+    test::require_eq(config.cache_root, std::string("/tmp/probe-cache"),
+                     "trailing slash must be stripped from cache_root");
+    test::require_eq(config.cache_key_file, std::string("/tmp/probe-cache-key"),
+                     "cache_key_file override");
+    test::require_eq(config.cache_max_bytes, std::size_t{1048576},
+                     "cache_max_bytes override");
+    test::require_eq(config.cache_segment_bytes, std::size_t{65536},
+                     "cache_segment_bytes override");
+    test::require_eq(config.cache_segment_events, std::size_t{16},
+                     "cache_segment_events override");
+    test::require_eq(config.cache_min_free_bytes, std::size_t{0},
+                     "cache_min_free_bytes override");
+    test::require_eq(config.state_max_age_ms, 50, "state_max_age_ms override");
+    test::require_eq(config.cache_state_check_ms, 10, "cache_state_check_ms override");
+
+    auto expect_failure = [](std::map<std::string, std::string> bad,
+                             const std::string& what) {
+        probe::writer::UdsClientConfig parsed;
+        std::string message;
+        test::require(!probe::writer::parse_client_config(bad, "conn", parsed, message),
+                      what);
+        test::require(!message.empty(), what + " (missing error text)");
+    };
+
+    auto bad_bool = valid_config();
+    bad_bool["cache_enabled"] = "maybe";
+    expect_failure(bad_bool, "invalid cache_enabled must fail");
+
+    auto relative_root = valid_config();
+    relative_root["cache_root"] = "cache";
+    expect_failure(relative_root, "relative cache_root must fail");
+
+    auto root_slash = valid_config();
+    root_slash["cache_root"] = "/";
+    expect_failure(root_slash, "cache_root=/ must fail instead of becoming empty");
+
+    auto relative_key = valid_config();
+    relative_key["cache_key_file"] = "cache-key";
+    expect_failure(relative_key, "relative cache_key_file must fail");
+
+    auto tiny_segment = valid_config();
+    tiny_segment["cache_segment_bytes"] = "1024";
+    expect_failure(tiny_segment, "cache_segment_bytes below 4096 must fail");
+
+    auto segment_over_budget = valid_config();
+    segment_over_budget["cache_max_bytes"] = "1048576";
+    segment_over_budget["cache_segment_bytes"] = "2097152";
+    expect_failure(segment_over_budget, "cache_segment_bytes > cache_max_bytes must fail");
+
+    auto zero_segment_events = valid_config();
+    zero_segment_events["cache_segment_events"] = "0";
+    expect_failure(zero_segment_events, "zero cache_segment_events must fail");
+
+    auto zero_state_age = valid_config();
+    zero_state_age["state_max_age_ms"] = "0";
+    expect_failure(zero_state_age, "zero state_max_age_ms must fail");
+
+    auto fast_state_check = valid_config();
+    fast_state_check["cache_state_check_ms"] = "9";
+    expect_failure(fast_state_check, "cache_state_check_ms below 10 must fail");
+}
+
 TEST_CASE(queue_limits) {
     PayloadQueue queue(3, 10);
     test::require(queue.push("aa") == PayloadQueue::PushResult::kOk, "push aa");

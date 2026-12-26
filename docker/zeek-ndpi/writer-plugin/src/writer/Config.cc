@@ -15,6 +15,26 @@ constexpr std::uint64_t kMaxQueueCount = 1000000;
 constexpr std::uint64_t kMaxQueueBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kMaxInflightFrames = 4096;
 constexpr std::uint64_t kMaxInflightBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxCacheSegmentBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxCacheEvents = 1000000;
+constexpr std::uint64_t kMaxFreeBytes = 1024ULL * 1024ULL * 1024ULL * 1024ULL;
+
+bool parse_bool(const std::string& text, bool& out) {
+    if (text == "1" || text == "T" || text == "t" || text == "true" || text == "TRUE") {
+        out = true;
+        return true;
+    }
+    if (text == "0" || text == "F" || text == "f" || text == "false" || text == "FALSE") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool valid_cache_path(const std::string& path) noexcept {
+    return !path.empty() && path.front() == '/' && path.size() <= 4096;
+}
 
 bool parse_u64(const std::string& text, std::uint64_t min_value, std::uint64_t max_value,
                std::uint64_t& out) {
@@ -157,6 +177,55 @@ bool parse_client_config(const std::map<std::string, std::string>& values,
         return false;
     }
     if (!get_int(values, "audit_interval_ms", 0, 3600000, out.audit_interval_ms, error)) {
+        return false;
+    }
+
+    // SPK-04 cache options. Optional so the current script keeps working;
+    // the defaults live in UdsClientConfig.
+    const auto enabled_it = values.find("cache_enabled");
+    if (enabled_it != values.end() && !parse_bool(enabled_it->second, out.cache_enabled)) {
+        error = "writer option cache_enabled must be 0/1/T/F/true/false";
+        return false;
+    }
+    if (get_string(values, "cache_root", out.cache_root)) {
+        if (!valid_cache_path(out.cache_root)) {
+            error = "writer option cache_root must be an absolute path";
+            return false;
+        }
+        // Normalize trailing slashes; "/" itself would normalize to an empty
+        // string and silently put the cache in /zeek/<stream>, so reject it.
+        while (out.cache_root.size() > 1 && out.cache_root.back() == '/') {
+            out.cache_root.pop_back();
+        }
+        if (out.cache_root == "/") {
+            error = "writer option cache_root must not be /";
+            return false;
+        }
+    }
+    if (get_string(values, "cache_key_file", out.cache_key_file) &&
+        !valid_cache_path(out.cache_key_file)) {
+        error = "writer option cache_key_file must be an absolute path";
+        return false;
+    }
+    if (!apply_uint("cache_max_bytes", out.cache_max_bytes, 1024U * 1024U,
+                    kMaxCacheBytes) ||
+        !apply_uint("cache_segment_bytes", out.cache_segment_bytes, 4096,
+                    kMaxCacheSegmentBytes) ||
+        !apply_uint("cache_segment_events", out.cache_segment_events, 1, kMaxCacheEvents) ||
+        !apply_uint("cache_min_free_bytes", out.cache_min_free_bytes, 0, kMaxFreeBytes)) {
+        return false;
+    }
+    if (!get_int(values, "state_max_age_ms", 1, 600000, out.state_max_age_ms, error)) {
+        return false;
+    }
+    if (!get_int(values, "cache_state_check_ms", 10, 60000, out.cache_state_check_ms,
+                 error)) {
+        return false;
+    }
+    if (out.cache_segment_bytes > out.cache_max_bytes) {
+        // A segment larger than the whole budget could never be committed
+        // without immediately evicting itself; reject the configuration.
+        error = "cache_segment_bytes must be <= cache_max_bytes";
         return false;
     }
 

@@ -20,6 +20,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(ZeekPlugin)
 
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
 
 # Builds lib/PROBE-UDSWriter.<arch>.so plus the __zeek_plugin__ marker that
 # contains "PROBE::UDSWriter". The runtime image loads the nDPI plugin and
@@ -33,7 +34,12 @@ zeek_add_plugin(
         src/writer/Config.cc
         src/writer/PayloadQueue.cc
         src/writer/Protocol.cc
-        src/writer/UdsClient.cc)
+        src/writer/UdsClient.cc
+        src/cache/CacheStore.cc
+        src/cache/Crypto.cc)
 
-target_link_libraries(PROBE_UDSWriter PRIVATE Threads::Threads)
+target_include_directories(PROBE_UDSWriter PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+target_link_libraries(PROBE_UDSWriter PRIVATE Threads::Threads OpenSSL::Crypto)
 target_compile_options(PROBE_UDSWriter PRIVATE -Wall -Wextra -Wpedantic)

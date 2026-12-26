@@ -5,7 +5,7 @@
 //   - enqueue() runs on Zeek's logging backend thread and only touches a
 //     mutex-protected in-memory queue. It never connects, reads files or
 //     performs blocking I/O.
-//   - one sender thread owns connect/send/backoff/recovery.
+//   - one sender thread owns connect/send/backoff/cache/recovery.
 //   - one reader thread per connection validates response len/ver/type/seq/
 //     epoch and updates the shared error state.
 //
@@ -13,8 +13,14 @@
 //   KAFKA_UNAVAILABLE  -> C: drop queue/inflight, stop writing, audit, no cache;
 //                         recovery is detected from the SPK-04 control state
 //                         file (state == "A" with a newer mtime).
-//   CONNECTOR_STOPPING -> connector unavailable (B-like): close, keep the
-//                         bounded in-memory queue, reconnect with backoff.
+//   CONNECTOR_STOPPING -> connector unavailable (B-like): close, cache the
+//                         unacked frames, reconnect with backoff.
+//   Disconnect/connect failure without KAFKA_UNAVAILABLE -> B: the sender
+//                         moves pending frames into the SPK-04 disk cache
+//                         (bounded) and audits CLASSIFIED_B. Reconnect drains
+//                         committed segments in sequence order before new
+//                         frames; duplicates are allowed, committed segments
+//                         are never dropped by the drain path.
 //   BACKPRESSURE       -> retain the frame and retry the same seq after a
 //                         backoff (only safe when no later frame was sent;
 //                         otherwise close and requeue with a new seq).
@@ -28,10 +34,15 @@
 //                         assigns a new event_id per frame, so probe_id:
 //                         event_id only collapses duplicate deliveries of the
 //                         same envelope, never cross-connection resends.
-//                         Duplicates must be accepted, or deduped downstream
-//                         with a packet-level key.
 //
-// No disk cache is implemented in this round (SPK-04 deferred).
+// A fresh control-plane C ("state":"C", mtime within state_max_age_ms) while
+// the data connection is down suppresses cache writes entirely: the client
+// keeps the bounded in-memory queue and audits CACHE_SUPPRESSED_CONTROL_C.
+// A stale or missing state file is unknown and defaults to B (cache on).
+//
+// Cache failure (KEK/disk/permission) disables the cache: no plaintext
+// fallback, CACHE_UNAVAILABLE/CACHE_DEGRADED are audited, and B degrades to
+// the bounded in-memory queue with drop-new accounting.
 
 #pragma once
 
@@ -41,14 +52,17 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "Config.h"
 #include "PayloadQueue.h"
 #include "Protocol.h"
+#include "cache/CacheStore.h"
 
 namespace probe {
 namespace writer {
@@ -82,6 +96,27 @@ struct ClientStats {
     std::size_t queue_byte_limit = 0;
     std::size_t inflight_frames = 0;
     std::size_t inflight_bytes = 0;
+
+    // SPK-04 disk cache.
+    bool cache_enabled = false;
+    bool cache_available = false;
+    std::uint64_t classified_b_events = 0;
+    std::uint64_t cache_appended_events = 0;
+    std::uint64_t cache_appended_bytes = 0;
+    std::uint64_t cache_undelivered_segments = 0;
+    std::uint64_t cache_undelivered_bytes = 0;
+    std::uint64_t cache_undelivered_events = 0;
+    std::uint64_t cache_open_bytes = 0;
+    std::uint64_t cache_oldest_undelivered_ms = 0;
+    std::uint64_t cache_dropped_new_events = 0;
+    std::uint64_t cache_evicted_undelivered_segments = 0;
+    std::uint64_t cache_evicted_undelivered_events = 0;
+    std::uint64_t cache_unavailable_events = 0;
+    std::uint64_t cache_delivered_segments = 0;
+    std::uint64_t cache_delivered_events = 0;
+    std::uint64_t cache_corrupt_segments = 0;
+    std::uint64_t cache_drain_segments = 0;
+    std::uint64_t cache_drain_records = 0;
 };
 
 class UdsClient {
@@ -95,7 +130,8 @@ public:
     UdsClient& operator=(const UdsClient&) = delete;
 
     // Starts the sender thread. Returns false only if the thread cannot be
-    // created; connection failures are handled asynchronously.
+    // created; connection failures are handled asynchronously. The SPK-04
+    // cache is opened here (bounded setup I/O, never on enqueue()).
     bool start(std::string& error);
 
     // Non-blocking. Returns false when the record was dropped (queue full,
@@ -109,7 +145,9 @@ public:
 
     // Stops accepting records, waits up to flush_timeout_ms for the queue and
     // unacked frames to drain, then stops the threads and audits the final
-    // counters (including anything dropped at shutdown).
+    // counters (including anything dropped at shutdown). Frames still in
+    // memory are persisted to the cache when B is active and the cache is
+    // available; C never writes the cache.
     void finish();
 
     ClientStats stats() const;
@@ -118,8 +156,27 @@ private:
     struct PendingFrame {
         std::uint64_t seq = 0;
         std::string payload;
+        bool from_cache = false;
         std::chrono::steady_clock::time_point due;
     };
+
+    struct InflightFrame {
+        std::string payload;
+        bool from_cache = false;
+    };
+
+    struct ReplayState {
+        bool active = false;
+        std::uint64_t segment_id = 0;
+        std::vector<std::string> payloads;
+        std::size_t next_index = 0;
+        // Per-connection seq of replay index 0 (0 until the first record of
+        // this segment is sent on the current connection).
+        std::uint64_t first_seq = 0;
+        std::uint64_t last_sent_seq = 0;
+    };
+
+    enum class ControlView { kFreshA, kFreshC, kUnknown };
 
     struct FileStamp {
         bool valid = false;
@@ -141,10 +198,27 @@ private:
     FileStamp stat_state_file() const;
     bool read_state_file(std::string& out) const;
 
+    // SPK-04 cache integration (sender thread unless noted).
+    void open_cache();
+    void close_cache();
+    void refresh_cache_stats_locked();
+    ControlView read_control_state() const;
+    static const char* control_view_name(ControlView view);
+    void classify_b_locked(std::unique_lock<std::mutex>& lock, const std::string& trigger);
+    // Unthrottled control-state read used between cache_batches: a fresh
+    // control C must stop disk writes within one batch, not after the
+    // 500 ms classification interval.
+    void refresh_control_for_pump_locked(std::unique_lock<std::mutex>& lock);
+    void cache_pump(std::unique_lock<std::mutex>& lock);
+    void wait_for_backoff(std::unique_lock<std::mutex>& lock, std::uint64_t backoff_ms);
+    void load_replay_segment(std::unique_lock<std::mutex>& lock);
+    void abort_replay_locked(const std::string& stage, const std::string& detail);
+    void take_shutdown_payloads_locked(std::vector<std::string>& out);
+    std::string cache_detail_locked() const;
+
     void queue_audit_locked(const std::string& event, const std::string& detail);
     void flush_audits();
     std::string stats_detail_locked() const;
-    void count_shutdown_drops_locked();
 
     UdsClientConfig config_;
     AuditSink audit_sink_;
@@ -154,7 +228,7 @@ private:
     std::condition_variable cv_;
 
     std::deque<std::string> resend_;
-    std::map<std::uint64_t, std::string> inflight_;
+    std::map<std::uint64_t, InflightFrame> inflight_;
     std::size_t inflight_bytes_ = 0;
     // True while the sender has popped a payload but not yet registered it in
     // inflight_. Keeps finish() from treating the queue as drained during the
@@ -176,6 +250,7 @@ private:
     bool stopping_ = false;
     bool finishing_ = false;
     bool started_ = false;
+    bool starting_ = false;
     bool finish_started_ = false;
     bool final_audited_ = false;
 
@@ -186,6 +261,10 @@ private:
     std::uint64_t connects_ = 0;
     std::uint64_t connect_failures_ = 0;
     std::uint64_t dropped_c_state_ = 0;
+    // First-drop-of-the-episode audit flag. Entering C can already discard
+    // queued/in-flight frames (reported by the kafka_unavailable audit), so
+    // dropped_c_state_ does not necessarily start at 1 for new drops.
+    bool c_drop_new_audited_ = false;
     std::uint64_t dropped_finish_ = 0;
     std::uint64_t dropped_invalid_ = 0;
     std::uint64_t dropped_oversize_ = 0;
@@ -196,6 +275,32 @@ private:
     std::uint64_t recovery_events_ = 0;
     std::uint64_t half_frames_ = 0;
     std::uint64_t requeued_frames_ = 0;
+
+    // SPK-04 cache state (guarded by mu_).
+    std::unique_ptr<probe::egress::cache::CacheStore> cache_;
+    bool cache_enabled_ = false;
+    bool cache_available_ = false;
+    bool cache_closed_ = false;
+    probe::egress::cache::CacheStats cache_stats_{};
+    bool b_classified_ = false;
+    bool cache_control_c_ = false;
+    std::string b_trigger_;
+    std::chrono::steady_clock::time_point last_control_check_{};
+    std::chrono::steady_clock::time_point cache_retry_after_{};
+    std::chrono::steady_clock::time_point cache_degrade_audit_at_{};
+    std::chrono::steady_clock::time_point last_cache_store_audit_{};
+    std::chrono::steady_clock::time_point drain_retry_after_{};
+    std::chrono::steady_clock::time_point replay_failure_audit_at_{};
+    std::uint64_t classified_b_events_ = 0;
+    std::uint64_t cache_unavailable_events_ = 0;
+    std::uint64_t cache_drop_audit_events_ = 0;
+    std::uint64_t cache_drain_delivered_segments_ = 0;
+    std::uint64_t cache_drain_delivered_records_ = 0;
+    bool cache_drain_episode_ = false;
+    // Payloads currently held outside mu_ by cache_pump().
+    std::size_t pump_payloads_ = 0;
+    ReplayState replay_;
+    bool replay_loading_ = false;
 
     FileStamp c_entry_stamp_;
     std::int64_t c_entry_wall_ns_ = 0;

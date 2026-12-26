@@ -5,9 +5,16 @@
 columns must not change (the writer e2e counts exactly 31 envelopes from it).
 ``m2a`` is a separate capture with a TLS handshake carrying a deterministic
 self-issued certificate, so the certificate columns gain real evidence without
-touching the M1 envelope count.
+touching the M1 envelope count. It also negotiates ALPN so both ALPN columns
+are observable.
+
+The W34 fingerprint columns (``ndpi_ja3s``/``ndpi_ja3c``/``ndpi_ja4c``/
+``ndpi_tls_cert_sha1``/``ndpi_tls_alpn``/``ndpi_tls_alpn_offered``) are checked
+for format on every row: when a value is exported it must be a real
+fingerprint, never an empty string or an all-zero placeholder.
 """
 
+import re
 import sys
 
 BASE_FIELDS = [
@@ -33,7 +40,16 @@ METADATA_FIELDS = [
     "ndpi_quic_version",
 ]
 
-FIELDS = BASE_FIELDS + METADATA_FIELDS
+FINGERPRINT_FIELDS = [
+    "ndpi_ja3s",
+    "ndpi_ja3c",
+    "ndpi_ja4c",
+    "ndpi_tls_cert_sha1",
+    "ndpi_tls_alpn",
+    "ndpi_tls_alpn_offered",
+]
+
+FIELDS = BASE_FIELDS + METADATA_FIELDS + FINGERPRINT_FIELDS
 
 STRING_FIELDS = [
     "ndpi_master",
@@ -48,9 +64,36 @@ STRING_FIELDS = [
     "ndpi_tls_subject",
     "ndpi_tls_issuer",
     "ndpi_quic_version",
-]
+] + FINGERPRINT_FIELDS
 
 MAX_STRING_BYTES = 512
+
+# Fingerprints are exported as lowercase hex: JA3S/JA3C are MD5 (32 digits),
+# the certificate digest is SHA-1 (40 digits). ndpi_ja4c carries the JA4 client
+# string exactly as nDPI renders it (ja4_client[37]): 36 characters made of the
+# JA4_a prefix (protocol, 2-char version, SNI flag, cipher/extension counts,
+# first/last ALPN character) plus two 12-hex truncated SHA-256 sections.
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
+JA4_CLIENT = re.compile(
+    r"^[tdq](?:13|12|11|10|s3|s2|d1|d2|d3|00)[di][0-9]{2}[0-9]{2}"
+    r"[A-Za-z0-9]{2}_[0-9a-f]{12}_[0-9a-f]{12}$"
+)
+
+FINGERPRINT_FORMATS = {
+    "ndpi_ja3s": HEX32,
+    "ndpi_ja3c": HEX32,
+    "ndpi_ja4c": JA4_CLIENT,
+    "ndpi_tls_cert_sha1": HEX40,
+}
+
+# nDPI keeps these digests in zero-filled buffers until it observes the
+# handshake, so an all-zero value means "not parsed" and must be exported as
+# unset instead of as a fake fingerprint.
+NONZERO_FINGERPRINTS = ("ndpi_ja3s", "ndpi_ja3c", "ndpi_tls_cert_sha1")
+
+# Shorthand used by the per-flow expectations below.
+FORMAT_TOKENS = {"hex32": HEX32, "hex40": HEX40, "ja4": JA4_CLIENT}
 
 M1_CASES = {
     40001: {"master": "TLS", "app": "Google"},
@@ -148,6 +191,24 @@ M2A_CASES = {
 }
 
 M2A_SUBJECT = "C=US, O=ndpi-zeek, CN=www.cloudflare.com"
+
+# W34 fingerprint expectations for the m2a flow. The ServerHello negotiates
+# ALPN "h2" and the ClientHello offers "h2,http/1.1"; the handshake also
+# carries a certificate, so every column in this table must be populated.
+# Only formats are pinned, not the digest values: nDPI sorts the cipher and
+# extension lists while computing JA4, so the JA3C pre-image is not the
+# canonical ClientHello order and a golden MD5 would freeze that internal
+# detail (see src/egress/zeek-ndpi/DESIGN.md).
+M2A_FINGERPRINTS = {
+    42001: {
+        "ja3s": "hex32",
+        "ja3c": "hex32",
+        "ja4c": "ja4",
+        "tls_cert_sha1": "hex40",
+        "tls_alpn": "h2",
+        "tls_alpn_offered": "h2,http/1.1",
+    },
+}
 
 M2A_METADATA = {
     42001: {
@@ -260,7 +321,85 @@ def check_metadata(port, values, expected, errors):
             )
 
 
-def validate(rows, cases, metadata):
+def check_fingerprints(rows, expected_by_port, errors):
+    """Check the W34 TLS fingerprint / ALPN columns.
+
+    Every row goes through the format gate: a value that is present must be a
+    real fingerprint in the documented encoding. "Unset" is the only allowed
+    way to say "not observed" — never an empty string and never a zero hash
+    (the C++ side refuses to assign all-zero digests). The m2a flow then
+    asserts the exact ALPN values and that every fingerprint column is present.
+    """
+    for row in rows:
+        port = row.get("id.orig_p", "?")
+
+        for field, pattern in FINGERPRINT_FORMATS.items():
+            value = row.get(field, "-")
+            if value == "-":
+                continue
+            if not value:
+                errors.append(
+                    f"client port {port}: {field} is an empty string, "
+                    "expected unset or a fingerprint"
+                )
+            elif not pattern.match(value):
+                errors.append(
+                    f"client port {port}: {field}={value!r} is not a valid "
+                    f"fingerprint ({pattern.pattern})"
+                )
+            elif field in NONZERO_FINGERPRINTS and set(value) == {"0"}:
+                errors.append(
+                    f"client port {port}: {field} is an all-zero placeholder, "
+                    "expected unset"
+                )
+
+        for field in ("ndpi_tls_alpn", "ndpi_tls_alpn_offered"):
+            value = row.get(field, "-")
+            if value == "-":
+                continue
+            if not value or not value.isprintable() or " " in value:
+                errors.append(
+                    f"client port {port}: {field}={value!r} is not a "
+                    "printable protocol name list"
+                )
+
+    for port, expected in expected_by_port.items():
+        row = next(
+            (
+                candidate
+                for candidate in rows
+                if candidate.get("id.orig_p") == str(port)
+            ),
+            None,
+        )
+        if row is None:
+            # The per-port loop in validate() already reports a missing flow.
+            continue
+
+        for field, want in expected.items():
+            value = row.get(f"ndpi_{field}", "-")
+            if value == "-":
+                errors.append(
+                    f"client port {port}: ndpi_{field} is unset, "
+                    f"expected {want!r}"
+                )
+                continue
+
+            pattern = FORMAT_TOKENS.get(want)
+            if pattern is not None:
+                if not pattern.match(value):
+                    errors.append(
+                        f"client port {port}: ndpi_{field}={value!r} does "
+                        f"not match {pattern.pattern}"
+                    )
+            elif value != want:
+                errors.append(
+                    f"client port {port}: ndpi_{field}={value!r}, "
+                    f"expected {want!r}"
+                )
+
+
+def validate(rows, cases, metadata, fingerprints):
     errors = []
     by_client_port = {}
     for row in rows:
@@ -282,6 +421,7 @@ def validate(rows, cases, metadata):
         )
 
     check_string_bounds(rows, errors)
+    check_fingerprints(rows, fingerprints, errors)
 
     for port, expected in cases.items():
         row = by_client_port[port]
@@ -330,7 +470,7 @@ def main(path, suite):
             raise SystemExit(
                 f"expected {len(M2A_CASES)} connections, got {len(rows)}"
             )
-        validate(rows, M2A_CASES, M2A_METADATA)
+        validate(rows, M2A_CASES, M2A_METADATA, M2A_FINGERPRINTS)
         print("NDPI::Zeek M2a metadata assertions passed")
         return
 
@@ -341,7 +481,7 @@ def main(path, suite):
         raise SystemExit(
             f"expected {len(M1_CASES)} connections, got {len(rows)}"
         )
-    validate(rows, M1_CASES, M1_METADATA)
+    validate(rows, M1_CASES, M1_METADATA, {})
     print("NDPI::Zeek M1 pcap assertions passed")
 
 

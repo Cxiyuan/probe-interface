@@ -114,17 +114,22 @@ bool GetL3Buffer(const zeek::Packet& pkt, const unsigned char*& data, unsigned s
     return true;
 }
 
-// Copy at most kMaxFieldBytes bytes, replacing ASCII control characters so a
-// hostile payload cannot inject tabs, newlines or other log delimiters.
-std::string SanitizeString(const char* value) {
+// Copy at most min(capacity, kMaxFieldBytes) bytes, replacing ASCII control
+// characters so a hostile payload cannot inject tabs, newlines or other log
+// delimiters. ``capacity`` bounds the read for fixed-size nDPI buffers
+// (ja3_server[33], ja4_client[37]) that are not guaranteed to be terminated
+// if a future nDPI fills them completely.
+std::string SanitizeString(const char* value, std::size_t capacity = kMaxFieldBytes) {
     if ( value == nullptr )
         return {};
 
-    std::string out;
-    out.reserve(kMaxFieldBytes);
+    const std::size_t limit = std::min(capacity, kMaxFieldBytes);
 
-    for ( const char* cursor = value; *cursor != '\0' && out.size() < kMaxFieldBytes; ++cursor ) {
-        const auto byte = static_cast<unsigned char>(*cursor);
+    std::string out;
+    out.reserve(limit);
+
+    for ( std::size_t i = 0; i < limit && value[i] != '\0'; ++i ) {
+        const auto byte = static_cast<unsigned char>(value[i]);
         out.push_back(byte < 0x20 || byte == 0x7f ? '?' : static_cast<char>(byte));
     }
 
@@ -143,6 +148,39 @@ void AppendToken(std::string& out, const char* token) {
 
     const std::size_t room = kMaxFieldBytes - out.size();
     out.append(token, std::min(std::strlen(token), room));
+}
+
+// One component of a JA3 pre-image: unsigned decimal values joined by '-'.
+// An empty list stays empty, which is the JA3 encoding for "component not
+// offered" (e.g. "771,4865-4866,,29-23,0"). nDPI caps every list at
+// MAX_NUM_JA entries; the clamp is repeated here so a corrupted count can
+// never walk past the arrays inside ndpi_tls_client_info.
+void AppendDecimalList(std::string& out, const u_int16_t* values, u_int16_t count) {
+    const u_int16_t limit =
+        count < static_cast<u_int16_t>(MAX_NUM_JA) ? count : static_cast<u_int16_t>(MAX_NUM_JA);
+
+    for ( u_int16_t i = 0; i < limit; ++i ) {
+        if ( i > 0 )
+            out.push_back('-');
+
+        out.append(std::to_string(values[i]));
+    }
+}
+
+// Lowercase hex rendering used for both fingerprints nDPI keeps as raw bytes
+// (SHA-1) and the MD5 we compute for JA3C.
+std::string HexLower(const unsigned char* bytes, std::size_t length) {
+    static constexpr char kHexDigits[] = "0123456789abcdef";
+
+    std::string out;
+    out.reserve(length * 2);
+
+    for ( std::size_t i = 0; i < length; ++i ) {
+        out.push_back(kHexDigits[(bytes[i] >> 4) & 0x0f]);
+        out.push_back(kHexDigits[bytes[i] & 0x0f]);
+    }
+
+    return out;
 }
 
 // The nDPI flow struct keeps TLS/DTLS/QUIC metadata in the protos union; it
@@ -304,6 +342,69 @@ void NdpiTap::SnapshotTls() {
         if ( ndpi_quic_version2str(version, static_cast<int>(sizeof(version)), tls.quic_version) != nullptr )
             quic_version_ = SanitizeString(version);
     }
+
+    // Server-side JA3 (JA3S). nDPI hashes the ServerHello itself and stores
+    // the 32 lowercase hex digits; the buffer stays zero-filled when no
+    // ServerHello was dissected (half-open flows, TLS 1.3 reshuffling), so an
+    // empty string means "not observed".
+    ja3s_ = SanitizeString(tls.ja3_server, sizeof(tls.ja3_server));
+
+    // Client-side JA4 as rendered by nDPI (36 characters, see DESIGN.md).
+    ja4c_ = SanitizeString(tls.ja4_client, sizeof(tls.ja4_client));
+
+    // Client-side JA3 (JA3C) has no nDPI output field: rebuild the pre-image
+    // from the structured ClientHello and hash it. nDPI only allocates
+    // ja_client when tls.metadata.ja_data is enabled (Plugin::InitPostScript)
+    // and only copies it after it computed JA4, which sorts the cipher and
+    // extension lists in place (see DESIGN.md for the consequence).
+    if ( tls.ja_client != nullptr ) {
+        const ndpi_tls_client_info& ja = *tls.ja_client;
+
+        // JA3 = SSLVersion,Ciphers,Extensions,EllipticCurves,PointFormats.
+        // A zero version or an empty cipher list cannot form a usable
+        // pre-image, so those flows keep the column unset instead of
+        // exporting a hash of partial data.
+        if ( ja.tls_handshake_version != 0 && ja.num_ciphers > 0 ) {
+            std::string pre_image;
+            pre_image.reserve(256);
+
+            pre_image.append(std::to_string(ja.tls_handshake_version));
+            pre_image.push_back(',');
+            AppendDecimalList(pre_image, ja.cipher, ja.num_ciphers);
+            pre_image.push_back(',');
+            AppendDecimalList(pre_image, ja.tls_extension, ja.num_tls_extensions);
+            pre_image.push_back(',');
+            AppendDecimalList(pre_image, ja.elliptic_curve_group, ja.num_elliptic_curve_groups);
+            pre_image.push_back(',');
+            AppendDecimalList(pre_image, ja.elliptic_curve_point_format,
+                              ja.num_elliptic_curve_point_format);
+
+            unsigned char digest[16] = {};
+            ndpi_md5(reinterpret_cast<const u_char*>(pre_image.data()), pre_image.size(), digest);
+            ja3c_ = HexLower(digest, sizeof(digest));
+        }
+    }
+
+    // SHA-1 of the first certificate in the Certificate message. nDPI keeps
+    // the raw 20 bytes; an unparsed certificate leaves them zero-filled, and
+    // a digest of all zeros is never exported (it is not a real fingerprint).
+    bool sha1_set = false;
+    for ( const auto byte : tls.sha1_certificate_fingerprint ) {
+        if ( byte != 0 ) {
+            sha1_set = true;
+            break;
+        }
+    }
+
+    if ( sha1_set )
+        tls_cert_sha1_ = HexLower(tls.sha1_certificate_fingerprint,
+                                 sizeof(tls.sha1_certificate_fingerprint));
+
+    // negotiated_alpn is the ServerHello selection; advertised_alpns is the
+    // ClientHello offer list, comma separated by nDPI ("h2,http/1.1"). Both
+    // are heap buffers owned by nDPI and NULL when absent.
+    tls_alpn_ = SanitizeString(tls.negotiated_alpn);
+    tls_alpn_offered_ = SanitizeString(tls.advertised_alpns);
 }
 
 void NdpiTap::ReleaseFlow() {
@@ -360,6 +461,12 @@ void NdpiTap::UpdateConnVal(zeek::RecordVal* conn_val) {
     assign_string("ndpi_tls_subject", tls_subject_);
     assign_string("ndpi_tls_issuer", tls_issuer_);
     assign_string("ndpi_quic_version", quic_version_);
+    assign_string("ndpi_ja3s", ja3s_);
+    assign_string("ndpi_ja3c", ja3c_);
+    assign_string("ndpi_ja4c", ja4c_);
+    assign_string("ndpi_tls_cert_sha1", tls_cert_sha1_);
+    assign_string("ndpi_tls_alpn", tls_alpn_);
+    assign_string("ndpi_tls_alpn_offered", tls_alpn_offered_);
 
     if ( tls_not_before_known_ )
         assign_time("ndpi_tls_not_before", tls_not_before_);

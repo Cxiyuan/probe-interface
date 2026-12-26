@@ -384,12 +384,20 @@ def tls_client_hello(hostname, tls13):
     return b"\x16\x03\x01" + struct.pack("!H", len(handshake)) + handshake
 
 
-def tls_server_hello(tls13):
+def tls_server_hello(tls13, alpn=None):
     extensions = b""
     cipher = 0x1301 if tls13 else 0xC02F
     session_id = b""
     if tls13:
         extensions = tls_extension(0x002B, struct.pack("!H", 0x0304))
+    if alpn is not None:
+        # application_layer_protocol_negotiation: one ProtocolName entry.
+        # Only the m2a capture asks for it, so m1.pcap stays byte-identical.
+        protocol = alpn.encode("ascii")
+        name_list = bytes([len(protocol)]) + protocol
+        extensions += tls_extension(
+            0x0010, struct.pack("!H", len(name_list)) + name_list
+        )
     body = (
         struct.pack("!H", 0x0303)
         + bytes(range(32, 64))
@@ -752,11 +760,16 @@ def write_m2a_metadata(writer):
 
     Kept in its own capture so the long-standing m1.pcap stays byte-for-byte
     identical: the writer e2e asserts exactly 31 envelopes from m1.pcap.
+
+    The ServerHello negotiates ALPN "h2" so ndpi_tls_alpn (the negotiated
+    value) is observable; the ClientHello offers "h2,http/1.1", which is what
+    ndpi_tls_alpn_offered reports. Both are ordinary protocol behaviour on a
+    real TLS 1.2 connection and add no risk bit.
     """
     cert_flow = TcpFlow(writer, 42001, 443, syn_options=M2A_SYN_OPTIONS)
     cert_flow.handshake()
     cert_flow.client_data(tls_client_hello(M2A_CERT_COMMON_NAME, tls13=False))
-    cert_flow.server_data(tls_server_hello(tls13=False))
+    cert_flow.server_data(tls_server_hello(tls13=False, alpn="h2"))
     cert_flow.server_data(tls_certificate(self_signed_certificate_der()))
     cert_flow.close()
 

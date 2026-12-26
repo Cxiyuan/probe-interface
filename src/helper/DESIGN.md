@@ -139,7 +139,7 @@
 | `config.revisions` | `{}` | 已实现 | `{revisions:[{revision,size,created_at}],active}`（不返回正文） |
 | `config.rollback` | `{"revision": "<sha256>", "restart"?}` | 已实现，受 `HELPER_ALLOW_CONFIG_APPLY` | 备份当新内容 apply，结果多 `rolled_back_from` |
 | `system.restart_probe` | `{}` | 已实现但默认关闭 | `{unit,exit_code,stderr_tail}`（`HELPER_ALLOW_RESTART=1` 才可用） |
-| `version` | `{}` | 已实现（只读） | 版本清单：`helper_version/probe_bin/probe_version/probe_error/socket/actions/upgrade_enabled`（§14.1） |
+| `version` | `{}` | 已实现（只读） | 版本清单：`helper_version/probe_bin/probe_version/probe_error/socket/actions/apply_enabled/restart_enabled/upgrade_enabled`（§14.1） |
 | `upgrade.probe` | `{"artifact_path", "sha256", "restart"?}` | 登记且校验入参，**本期固定 501** | 入参/路径/校验和/大小校验 → `501 unsupported`；不下载、不替换（§14.2） |
 
 补充约定：
@@ -358,6 +358,9 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
   `HELPER_MAX_FRAME_BYTES` 推导出的**有效**上限（§2/§7）；
   `versions` 与 `upgrade` 两段见 §14.6（`versions.probe_version` 恒为 `null`，
   `upgrade.implemented` 恒为 `false`）；**不创建 socket、不建目录、不调用 probe**；
+  顶层 `apply_enabled`/`restart_enabled` 是 `HELPER_ALLOW_CONFIG_APPLY`/
+  `HELPER_ALLOW_RESTART` 的取值快照（与 `version` 动作同源）：BFF 能力矩阵据此判断
+  “写配置/重启”是否开放，而不是看 socket 在不在；
 - 失败 → stderr 一行 `error: ...`，退出 2（与 BFF 的 `manger --check` 对齐）。
 
 ### 8.1 `probe_bin` 的安全判据（QA S3）
@@ -550,10 +553,10 @@ W33（QA S3）在 `settings.py` 内加了 `probe_bin` 的 lstat 判据
 | `test_actions.py` | 白名单现在 9 个名字（`version`/`upgrade.probe` 的登记与升级参数在 `test_version_upgrade.py`）、拒绝未知动作、参数缺失/多余/可选键、登记未分派的行为**默认拒绝**（`implemented` 真假都落到同一条“no dispatch branch” 501，绝不兜底 restart，QA S3）、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、content 上限随帧上限推导、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断与密钥掩码（`token|secret|password|passwd|api_key|authorization|bearer|cookie|credential|session`，QA P3）、**先脱敏后截断**的顺序（被截断切断的 token 行不得漏掩码）、干净输出不被误掩 |
 | `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、**备份目录 fsync 在正式 replace 之前失败 → 502 且目标不动**（含 `os.open` 失败：QA P3/S2）、**新建 `.revisions`/`<sha256>` 目录项在 replace 前 fsync 目录本身+父目录链**、正式 replace 后目录 fsync EIO/`os.open` 失败只告警并保留旧备份、replace 后 prune 失败只告警（`current=None` 首写与有 current 两种场景，`UpstreamFailedError`/`OSError`/条目 `EACCES` 都覆盖，QA S1/S3）、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目/**只跳过 ENOENT、EACCES 一律 502**、revisions 根/`<sha256>` 子目录的符号链接拒绝（`lstat` 真目录，QA P3/S3）、FIFO 目标/备份不阻塞即 502（`O_NONBLOCK`+`lstat`）、rollback（新 revision + 格式/未知/符号链接文件/**符号链接 `<sha256>` 目录**/非目录条目 + **`sha256(content) != revision` → 502**）、422 stderr 密钥掩码 |
 | `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、version（含 `socket` 回显）、upgrade.probe（默认 501 / 非法 sha256 400）、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、读超时 408、**慢速分片在整帧预算内被 408 切断**（每 < timeout 发 1 字节）、SIGTERM 式 shutdown |
-| `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`/`version`/`upgrade`/`upgrade_enabled`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket、runtime 目录与升级目录 |
+| `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/`restart_enabled`/帧推导的 `max_content_bytes`/`version`/`upgrade`/`upgrade_enabled`；两开关默认 `true`/`false`，`HELPER_ALLOW_CONFIG_APPLY=0`/`HELPER_ALLOW_RESTART=1` 的 env 覆盖如实回显）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket、runtime 目录与升级目录 |
 | `test_probe_bin.py` | `probe_bin` 的 lstat 判据（QA S3，§8.1）：单链接普通文件 + root 属主 + 组/其他不可写才通过；**符号链接（含悬空）、硬链接（`st_nlink=2`）、FIFO、目录、非 root 属主、组/其他可写、无执行位、缺失**逐项拒绝；`Settings.validate()` 与 `--check`（退出 2 + 文案）走同一套判据；`HELPER_PROBE_BIN_ALLOW_NONROOT` 的 env 解析与“**root 运行时是空操作**”的性质。非 root CI 下不 chown：属主分支用构造的 `stat`（只替换 `st_uid`），类型/链接数/权限位用真实文件（`symlink`/`os.link`/`os.mkfifo`/`chmod`） |
 | `test_deploy.py` | 部署产物静态守卫（QA S1/S2/S3）：drop-in 只含 `[Service]` + `ReadWritePaths=<probe_bin 目录> /var/lib/probe-helper/releases`（**双路径**；负例：主单元不得出现任一，也不得出现整目录 `/var/lib/probe-helper`），主单元 `ReadWritePaths` 恒为 `/xbits/etc /run` 且注释指向 drop-in；`verify-helper.sh` 用文件事实判开关（`HELPER_ALLOW_UPGRADE=1` 时 helper 缺失也硬检查）、`ReadWritePaths` 归一化变体（`-` 前缀/尾随斜杠）、parent/`releases`/`updates` 0700 root 与 `allowlist.json` 0600 root 检查、`--self-test` 存在；加固项按 `systemctl show` **合并后生效值**逐项判缺失/放宽（含 `NoNewPrivileges`/`PrivateTmp`/`ProtectHome`/`ProtectSystem`/`UMask` 等，并扫 drop-in 复位行）、备份目录私有化（`create_backup_dir`/`private_dir_ok`/`path_under_roots`，负例：符号链接）、restart **绝不代跑 `systemctl restart`**（`restart_verdict`）、默认要求 helper 可执行（`--skip-helper-check` 才 SKIP）且**不再从 `PATH` 回退找 helper**、`config.target` 空值/与 `--config` 不一致 FAIL（`config_target_verdict` + `same_path`/`canonical_path`）、`ExecStart` 必须与 `--helper-bin` 同一文件（`exec_start_path`/`helper_path_verdict`）、health 地址推导失败不回退 8787（`api_url_valid`）；`ACCEPTANCE.md`/`DESIGN.md` 写着 drop-in/EROFS/`systemd-analyze security`/`allowlist.json` 0600 root:root/`releases` 0700 与“BFF 不写” |
-| `test_version_upgrade.py` | `version` 动作的固定 argv/env（含 `min(subprocess_timeout, 3s)` 的短超时）、首行截断、stdout 密钥掩码、`probe --version` 失败/超时/缺失/空输出（动作仍成功 + `probe_error`）、升级开关回显；`allowlist_path()` 指向 `<updates>/allowlist.json` 且本期一次 `open` 都没有；`upgrade.probe` 的登记/闭集参数、sha256 格式（大小写/长度/非字符串）、artifact 路径（相对/`..`/越界/符号链接越界/末段符号链接/硬链接（`st_nlink != 1`）/目录/缺失/目录本身）、大小（空/上限/超限/可注入上限）、`restart` 布尔、开关先于文件系统（monkeypatch `os.stat`/`realpath`/`open` 断言 0 次调用）、**合法临时 artifact（真实 tempfile 目录、单链接、限内大小）也只到 501**（不写盘），校验通过后 501（message 明确“shape/size validated；content sha256/signature not verified”）且无子进程无写盘 |
+| `test_version_upgrade.py` | `version` 动作的固定 argv/env（含 `min(subprocess_timeout, 3s)` 的短超时）、首行截断、stdout 密钥掩码、`probe --version` 失败/超时/缺失/空输出（动作仍成功 + `probe_error`）、`apply_enabled`/`restart_enabled`/`upgrade_enabled` 回显（默认 `true`/`false`/`false`，构造参数与 `HELPER_ALLOW_CONFIG_APPLY`/`HELPER_ALLOW_RESTART` env 覆盖）；`allowlist_path()` 指向 `<updates>/allowlist.json` 且本期一次 `open` 都没有；`upgrade.probe` 的登记/闭集参数、sha256 格式（大小写/长度/非字符串）、artifact 路径（相对/`..`/越界/符号链接越界/末段符号链接/硬链接（`st_nlink != 1`）/目录/缺失/目录本身）、大小（空/上限/超限/可注入上限）、`restart` 布尔、开关先于文件系统（monkeypatch `os.stat`/`realpath`/`open` 断言 0 次调用）、**合法临时 artifact（真实 tempfile 目录、单链接、限内大小）也只到 501**（不写盘），校验通过后 501（message 明确“shape/size validated；content sha256/signature not verified”）且无子进程无写盘 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
 守卫（tracked 文件后缀含 `.py/.md/.toml/.txt/.service/.conf/.sh`、无
@@ -672,6 +675,8 @@ token 比较（`-` 前缀、尾随 `/`、`//`），新增 section `a2`（父目�
   "probe_error":null,
   "socket":"/run/probe-helper.sock",
   "actions":["config.validate","...","ping"],
+  "apply_enabled":true,
+  "restart_enabled":false,
   "upgrade_enabled":false
 },"error":null}
 ```
@@ -684,6 +689,8 @@ token 比较（`-` 前缀、尾随 `/`、`//`），新增 section `a2`（父目�
 | `probe_error` | object \| null | `{code,message}`，`code` ∈ `upstream_failed` / `upstream_timeout`；成功时恒为 `null`（字段始终存在） |
 | `socket` | string | 当前 socket 路径（`HELPER_SOCKET_PATH`），方便 BFF 确认自己连的是哪个实例 |
 | `actions` | string[] | 白名单顺序（与 `--check` 的 `actions` 一致） |
+| `apply_enabled` | bool | `HELPER_ALLOW_CONFIG_APPLY` 的取值快照（写路径是否开放；默认 `true`） |
+| `restart_enabled` | bool | `HELPER_ALLOW_RESTART` 的取值快照（`system.restart_probe` 与 apply 的 `restart=true` 是否开放；默认 `false`） |
 | `upgrade_enabled` | bool | `HELPER_ALLOW_UPGRADE` |
 
 纪律：
@@ -700,6 +707,9 @@ token 比较（`-` 前缀、尾随 `/`、`//`），新增 section `a2`（父目�
   版本串也可能带 token）：先把**整段** stdout 按行掩码，再取第一个非空行截到 200 字符。
   反过来（先截 200 字符再掩码）会把行尾的关键词切掉，前面的密钥片段就原样回给 BFF。
 - 该动作不写盘、不重启、没有除 `probe --version` 之外的子进程。
+- `apply_enabled`/`restart_enabled`/`upgrade_enabled` 是**只读快照**（值来自
+  `Actions` 的构造参数，即 `Settings`）：不新增权限，也不改变各动作自己的 501 判定；
+  BFF 只用它画能力矩阵——否则“socket 在”会被误读成“写配置/重启可用”。
 
 ### 14.2 `upgrade.probe`（本期 501）
 
@@ -967,6 +977,8 @@ RPC 入参的 `sha256` 只是“请求方声明”，实现期必须命中 allow
   "target_bin": "/usr/local/bin/probe",
   "implemented": false
 },
+"apply_enabled": true,
+"restart_enabled": false,
 "upgrade_enabled": false
 ```
 
@@ -977,12 +989,18 @@ RPC 入参的 `sha256` 只是“请求方声明”，实现期必须命中 allow
   会依赖 probe 可执行；真实 probe 版本只在 `version` 动作里查。
 - `upgrade.implemented=false` 是明确信号：动作已登记、参数可校验，但本期仍 501；
   因此 `unsupported_actions` 从 `[]` 变成 `["upgrade.probe"]`（BFF/脚本据此禁用按钮）。
-- `upgrade_enabled` 是顶层的开关快照，与 `apply_enabled`/`restart_enabled` 同风格。
+- `apply_enabled`/`restart_enabled`/`upgrade_enabled` 是顶层的三个开关快照（分别对应
+  `HELPER_ALLOW_CONFIG_APPLY`/`HELPER_ALLOW_RESTART`/`HELPER_ALLOW_UPGRADE`），
+  `describe()` 直接读 `Settings`，不向 helper 探活。BFF/部署脚本只能据此判断
+  “是否开放”，不能据此跳过 helper 自己的 501 判定；`version` 动作回的是同名字段（§14.1）。
 
 ### 14.7 BFF 侧（F-31 交接）
 
 - 设置页“版本”卡片：`version` 拿 `helper_version` / `probe_version` / `probe_bin`；
   `probe_error` 非空时显示“probe 版本不可用（code）”，**不要**当 5xx。
+- 能力矩阵的“写配置/重启/升级”开关直接读 `version` 的 `apply_enabled`/
+  `restart_enabled`/`upgrade_enabled`（不要再按“socket 是否存在”或自己读 env 推断）：
+  这三个字段就是 helper 当前进程的实际取值。
 - **BFF 不落盘升级 artifact、也不写 allowlist**：`/var/lib/probe-helper/updates/` 属于
   root/运维，BFF 进程（`probe-ui`）没有写权限；升级流程是“运维把 artifact 放到
   `updates/` 并在 `allowlist.json` 登记 sha256” → BFF 只传 **已落盘** 的

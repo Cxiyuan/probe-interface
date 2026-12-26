@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -96,6 +97,7 @@ def test_check_exits_zero_and_reports_summary(
     # upgrade.probe 已登记、参数可校验，但本期固定 501（DESIGN §14）。
     assert payload["unsupported_actions"] == ["upgrade.probe"]
     assert payload["apply_enabled"] is True
+    assert payload["restart_enabled"] is False
     assert payload["upgrade_enabled"] is False
     assert payload["versions"]["helper_version"] == __version__
     assert payload["versions"]["probe_bin"] == str(probe_stub)
@@ -119,7 +121,6 @@ def test_check_exits_zero_and_reports_summary(
     assert payload["config"]["keep_revisions"] == 20
     assert payload["config"]["max_content_bytes"] == effective_max_content_bytes(64 * 1024)
     assert payload["limits"]["max_frame_bytes"] == 64 * 1024
-    assert payload["restart_enabled"] is False
 
 
 def test_check_reports_the_frame_derived_content_limit(
@@ -334,6 +335,7 @@ def test_describe_reports_the_config_write_path(short_dir: Path, probe_stub: Pat
     payload = describe(settings, settings.peer_policy())
     assert payload["unsupported_actions"] == ["upgrade.probe"]
     assert payload["apply_enabled"] is True
+    assert payload["restart_enabled"] is False
     assert payload["upgrade_enabled"] is False
     assert payload["config"]["target"] == CONFIG_TARGET
     assert payload["config"]["revisions_dir"] == REVISIONS_DIR
@@ -354,6 +356,26 @@ def test_check_reports_the_upgrade_switch(
     # 开关打开也只是“参数校验可用”：动作本身仍然是未实现（DESIGN §14）。
     assert payload["upgrade"]["implemented"] is False
     assert payload["unsupported_actions"] == ["upgrade.probe"]
+
+
+def test_check_reports_the_apply_and_restart_switches_from_env(
+    valid_env: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """两个能力开关都从 env 读：`--check` 必须回显**实际**值（默认见上一个用例）。"""
+
+    monkeypatch.setenv("HELPER_ALLOW_CONFIG_APPLY", "0")
+    # HELPER_ALLOW_RESTART=1 时 validate() 还要求 systemctl 可执行；CI/开发机未必
+    # 有 systemd，这里只把常量指到当前解释器，验证 env → payload 的映射。
+    monkeypatch.setattr("probe_helper.settings.SYSTEMCTL_BIN", sys.executable)
+    monkeypatch.setenv("HELPER_ALLOW_RESTART", "1")
+
+    assert main(["--check"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["apply_enabled"] is False
+    assert payload["restart_enabled"] is True
+    # 既有段不受影响：顶层三个开关字段仍同风格。
+    assert payload["upgrade_enabled"] is False
+    assert payload["upgrade"]["enabled"] is False
 
 
 def test_describe_tolerates_an_unresolvable_group(short_dir: Path, probe_stub: Path) -> None:

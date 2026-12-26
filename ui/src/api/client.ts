@@ -18,8 +18,63 @@ export class ApiError extends Error {
 
 let csrfToken: string | null = null
 
+/** 一次 401 的上下文：调用方/全局处理器都需要知道是哪个请求失效了。 */
+export interface UnauthorizedInfo {
+  /** 触发 401 的相对路径（含查询串，例如 `/rules?limit=10`）。 */
+  path: string
+  /** BFF 错误封套里的 code；没有封套时是 `http_error`。 */
+  code: string
+}
+
+export type UnauthorizedHandler = (info: UnauthorizedInfo) => void
+
+let unauthorizedHandler: UnauthorizedHandler | null = null
+// 并发请求可能同时收到 401：只通知一次，避免重复 navigate/重定向循环。
+let unauthorizedNotified = false
+
+/**
+ * 注册全局 401 处理。必须在 Router 内注册（需要 `useNavigate`），见
+ * `components/unauthorized-bridge.tsx`。注册新 handler 视为开启新的会话周期，
+ * 会重置“已通知”状态；传 null 注销。
+ */
+export function setUnauthorizedHandler(
+  handler: UnauthorizedHandler | null
+): void {
+  unauthorizedHandler = handler
+  unauthorizedNotified = false
+}
+
+/**
+ * 登录/初始化端点用 401 表达“凭据错误”，这是调用方要就地展示的业务错误，
+ * 不是会话失效；交给全局处理器会导致登录页来回跳转。
+ */
+const UNAUTHORIZED_EXEMPT_PATHS = ["/auth/login", "/auth/bootstrap"] as const
+
+function isUnauthorizedExempt(path: string): boolean {
+  // 路径可能带查询串（目前 auth 端点没有），按 pathname 比较。
+  const pathname = path.split("?")[0]
+  return UNAUTHORIZED_EXEMPT_PATHS.some(
+    (exempt) => pathname === exempt || pathname.startsWith(`${exempt}/`)
+  )
+}
+
+function notifyUnauthorized(path: string, code: string): void {
+  if (unauthorizedHandler === null || unauthorizedNotified) {
+    return
+  }
+  if (isUnauthorizedExempt(path)) {
+    return
+  }
+  unauthorizedNotified = true
+  unauthorizedHandler({ path, code })
+}
+
 export function setCsrfToken(token: string | null): void {
   csrfToken = token
+  // 重新拿到会话（登录/初始化/刷新 session）后，下一次 401 必须能再次触发跳转。
+  if (token !== null) {
+    unauthorizedNotified = false
+  }
 }
 
 export function getCsrfToken(): string | null {
@@ -130,9 +185,15 @@ export async function apiFetch<T>(
       text
     ) as Partial<ApiErrorEnvelope> | null
     const error = envelope?.error
+    const code = error?.code ?? "http_error"
+    // 会话失效统一交给全局处理器（清 CSRF/session 缓存 + 回登录页），调用方仍会
+    // 收到 ApiError 用于就地展示；登录/初始化端点的 401 在 notify 里被豁免。
+    if (response.status === 401) {
+      notifyUnauthorized(path, code)
+    }
     throw new ApiError(
       response.status,
-      error?.code ?? "http_error",
+      code,
       error?.message ?? `HTTP ${response.status}`,
       error?.detail
     )

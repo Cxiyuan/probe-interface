@@ -28,6 +28,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { safeRedirectPath } from "@/lib/redirect"
 
 type Mode = "login" | "bootstrap"
 
@@ -40,7 +41,12 @@ export function LoginPage() {
   const [password, setPassword] = useState("")
   const [token, setToken] = useState("")
 
-  const from = (location.state as { from?: string } | null)?.from ?? "/"
+  // 全局 401 用 `?from=` 记录来源；RequireAuth 仍用 location.state（不改变守卫
+  // 进登录页时的 URL）。两条来源都只接受站内路径，非法值一律回概览。
+  const from =
+    safeRedirectPath(new URLSearchParams(location.search).get("from")) ??
+    safeRedirectPath((location.state as { from?: string } | null)?.from) ??
+    "/"
 
   const mutation = useMutation({
     mutationFn: async () => {

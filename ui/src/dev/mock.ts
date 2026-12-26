@@ -3,6 +3,7 @@ import { setupWorker } from "msw/browser"
 
 import { API_PREFIX } from "@/api/contract"
 import type { MockApiPath } from "@/api/contract"
+import { CONFIG_TEMPLATE, validateProbeConfig } from "@/dev/probe-config"
 import type {
   AuditEvent,
   AuditListResponse,
@@ -508,38 +509,7 @@ const AUDIT_EVENTS: AuditEvent[] = Array.from({ length: 120 }, (_, index) => {
 
 // ---- 配置管理（草稿/校验/应用/回滚/重启）mock 状态 ----
 // 状态放模块变量：dev 预览与 e2e 的多次请求共享同一份“探针”。
-const CONFIG_TEMPLATE = {
-  schema: "probe.config/v1",
-  capture: {
-    interface: "eth1",
-    snaplen: 262144,
-    promisc: true,
-    bpf: "not port 22",
-  },
-  queue: { max_packets: 65536, all_down_drop: true },
-  engines: [{ name: "zeek", enabled: true, veth: "zeek-out", peer: "zeek-in" }],
-  filters: { path: "/xbits/etc/filters.db" },
-  // contract-v1.5.0：connector 状态文件观测 + Suricata sidecar 声明。
-  connector_state: {
-    enabled: true,
-    state_file: "/run/probe/egress/connector-state.json",
-    stale_ms: 5000,
-    control_business: true,
-  },
-  spool: {
-    enabled: true,
-    handoff_enabled: true,
-    handoff_dir: "/var/lib/probe/spool/handoff",
-  },
-  suricata: { enabled: false },
-  api: {
-    bind: "127.0.0.1",
-    port: 8787,
-    auth: "bearer",
-    token: "<redacted>",
-  },
-}
-
+// 模板与校验在 dev/probe-config.ts：根键/分段键与 probe 的 only_keys 同步。
 const CONFIG_TEMPLATE_TEXT = JSON.stringify(CONFIG_TEMPLATE, null, 2)
 const DRAFT_LIMIT_BYTES = 48 * 1024
 
@@ -586,31 +556,6 @@ function normalizeConfigText(text: string): string | null {
   } catch {
     return null
   }
-}
-
-function configValidation(text: string): {
-  valid: boolean
-  exit_code: number
-  stderr_tail: string
-} {
-  const normalized = normalizeConfigText(text)
-  if (normalized === null) {
-    return {
-      valid: false,
-      exit_code: 2,
-      stderr_tail: "probe: config parse error: invalid JSON object",
-    }
-  }
-  const parsed = JSON.parse(normalized) as Record<string, unknown>
-  if (!("capture" in parsed)) {
-    return {
-      valid: false,
-      exit_code: 2,
-      stderr_tail:
-        "probe: config validation failed: missing required section 'capture'",
-    }
-  }
-  return { valid: true, exit_code: 0, stderr_tail: "" }
 }
 
 function helperOfflineMode(): boolean {
@@ -1212,7 +1157,7 @@ export const worker = setupWorker(
         { status: 404 }
       )
     }
-    const outcome = configValidation(content)
+    const outcome = validateProbeConfig(content)
     if (!outcome.valid) {
       return HttpResponse.json(
         {

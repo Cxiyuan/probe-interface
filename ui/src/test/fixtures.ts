@@ -107,10 +107,17 @@ export const configSettingsFixture: SettingsResponse = {
   ],
 }
 
+// probe 的有效配置形状（与 dev/probe-config.ts 的 CONFIG_TEMPLATE 同源）：只含
+// config.cpp 允许的根键，`capture.promiscuous`、引擎在 `dispatch.engines.zeek` 下。
 const configDocument = {
-  schema: "probe.config/v1",
-  capture: { interface: "eth1", snaplen: 131072, promisc: true },
-  engines: [{ name: "zeek", enabled: true, veth: "zeek-out" }],
+  capture: { interface: "eth1", snaplen: 131072, promiscuous: true },
+  filter: { default_allow_when_empty: false, max_rules: 1000 },
+  store: { path: "/xbits/data/filters.db" },
+  dispatch: {
+    engines: { zeek: { veth: "zeek-out", peer: "zeek-in" } },
+    queue_capacity: 65536,
+    create_veth: true,
+  },
   // contract-v1.5.0 新段：默认 connector 控制开启、Suricata 关闭。
   connector_state: {
     enabled: true,
@@ -118,8 +125,18 @@ const configDocument = {
     stale_ms: 5000,
     control_business: true,
   },
-  spool: { enabled: true, handoff_enabled: true },
+  spool: {
+    enabled: true,
+    path: "/var/lib/probe/spool",
+    handoff_enabled: true,
+    handoff_dir: "/var/lib/probe/spool/handoff",
+    max_bytes: 1073741824,
+    segment_bytes: 16777216,
+  },
   suricata: { enabled: false },
+  api: { host: "127.0.0.1", port: 8787, max_body_bytes: 1048576 },
+  platform: { sysfs_root: "/sys" },
+  log: { level: "info" },
 }
 
 export const configTemplateFixture: EffectiveConfigResponse = {
@@ -137,9 +154,9 @@ export const redactedConfigTemplateFixture: EffectiveConfigResponse = {
     ...configDocument,
     capture: { ...configDocument.capture, snaplen: 262144 },
     api: {
-      bind: "127.0.0.1",
+      host: "127.0.0.1",
       port: 8787,
-      auth: "bearer",
+      max_body_bytes: 1048576,
       token: "<redacted>",
     },
   },

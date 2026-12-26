@@ -14,12 +14,18 @@
   ``updates/``（`0700 root:root`）；BFF 不写该目录（DESIGN §14.5）。
 
 ``--check`` 与真正启动走同一套 ``validate()``，避免“启动时才发现配错”。
+
+``probe_bin`` 的校验是 **lstat 级**的（``check_probe_binary``）：必须是单链接普通文件、
+属主 root、组/其他不可写。``HELPER_PROBE_BIN_ALLOW_NONROOT=1`` 是给 CI/开发机
+（非 root 运行）用的放宽开关，它**只在 ``geteuid() != 0`` 时**追加当前 euid 为合法
+属主：helper 以 root 运行时该开关是空操作，生产无法借此执行别人拥有的二进制。
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+import stat
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Final
 
@@ -54,6 +60,13 @@ SOCKET_MODE_DEFAULT: Final = 0o660
 SOCKET_DIR_MODE_DEFAULT: Final = 0o755
 SOCKET_PATH_MAX: Final = 100  # sun_path 是 108 字节，留余量
 PROBE_BIN_DEFAULT: Final = "/usr/local/bin/probe"
+# probe_bin 的安全判据（QA S3）：属主必须是 root、单链接、组/其他不可写。
+# CI/开发机用自己 uid 建替身二进制，才有 ``HELPER_PROBE_BIN_ALLOW_NONROOT=1``；
+# 它只在非 root 运行时生效（见 ``probe_bin_allowed_owner_uids``）。
+PROBE_BIN_OWNER_UID: Final = 0
+PROBE_BIN_ALLOW_NONROOT_ENV: Final = "HELPER_PROBE_BIN_ALLOW_NONROOT"
+# 组/其他写位：出现了就说明“别人能改写 root 将要执行的二进制”。
+PROBE_BIN_FORBIDDEN_MODE_BITS: Final = 0o022
 ALLOWED_USER_DEFAULT: Final = "probe-ui"
 # 配置文件的属组默认 ``probe``：0640 root:probe 让 probe 进程读得到、其它人读不到。
 CONFIG_GROUP_DEFAULT: Final = "probe"
@@ -98,6 +111,106 @@ def _parse_float(raw: str, *, name: str, minimum: float, maximum: float) -> floa
     return value
 
 
+def probe_bin_allowed_owner_uids(
+    *, allow_nonroot: bool, euid: int | None = None
+) -> frozenset[int]:
+    """probe 二进制允许的属主 uid 集合：生产只有 root（``{0}``）。
+
+    ``allow_nonroot``（``HELPER_PROBE_BIN_ALLOW_NONROOT=1``）只服务于 CI/开发机：
+    runner 用自己 uid 建的替身二进制要能让 ``--check`` 跑起来。它**只在非 root
+    运行时**把当前 euid 追加进白名单，因此以 root 运行的 helper 永远只接受
+    root 拥有的 probe 二进制——即使 env 文件被写进这一行，生产也放宽不了。
+    """
+
+    current = os.geteuid() if euid is None else euid
+    allowed = {PROBE_BIN_OWNER_UID}
+    if allow_nonroot and current != PROBE_BIN_OWNER_UID:
+        allowed.add(current)
+    return frozenset(allowed)
+
+
+def check_probe_binary_stat(
+    path: str,
+    *,
+    mode: int,
+    uid: int,
+    nlink: int,
+    allowed_owner_uids: Collection[int] = (PROBE_BIN_OWNER_UID,),
+) -> None:
+    """纯判定 probe 二进制：只读 ``lstat`` 的 ``st_mode``/``st_uid``/``st_nlink``。
+
+    判据（DESIGN §8，QA S3）：
+
+    * 必须是**普通文件**：符号链接/FIFO/目录/设备一律拒绝。用的是 ``lstat``，
+      符号链接不会跟到目标——“校验的字节”与“执行的字节”不允许是两回事；
+    * ``st_nlink == 1``：硬链接的第二个名字可能在别处（BFF 可写的目录），
+      同 inode 的内容会被 root 之外的进程改写；
+    * 属主在 ``allowed_owner_uids`` 里（生产恒为 root，见
+      :func:`probe_bin_allowed_owner_uids`）；
+    * 不允许组/其他写（``st_mode & 0o022 == 0``）：否则同组用户/任何本地用户
+      都能改写 root 将要执行的二进制；
+    * 至少有可执行位（``st_mode & 0o111``）；能否真正执行由
+      :func:`check_probe_binary` 再用 ``os.access(X_OK)`` 补一层。
+    """
+
+    # 文件类型与权限位都在 st_mode 里；先取 S_IMODE，后面只看权限位。
+    perms = stat.S_IMODE(mode)
+    if stat.S_ISLNK(mode):
+        raise ConfigError(f"probe binary must not be a symlink: {path!r}")
+    if not stat.S_ISREG(mode):
+        raise ConfigError(
+            f"probe binary must be a regular file (got mode {perms:04o}, "
+            f"type={stat.S_IFMT(mode):#o}): {path!r}"
+        )
+    if nlink != 1:
+        raise ConfigError(
+            f"probe binary must not be a hard link (st_nlink={nlink}): {path!r}"
+        )
+    if (perms & 0o111) == 0:
+        raise ConfigError(f"probe binary is not executable (mode {perms:04o}): {path!r}")
+    if uid not in allowed_owner_uids:
+        owners = "/".join(str(allowed) for allowed in sorted(allowed_owner_uids))
+        raise ConfigError(
+            f"probe binary must be owned by uid {owners}, got uid={uid}: {path!r}"
+        )
+    if perms & PROBE_BIN_FORBIDDEN_MODE_BITS:
+        raise ConfigError(
+            f"probe binary must not be group/other writable (mode {perms:04o}, "
+            f"forbidden 0o{PROBE_BIN_FORBIDDEN_MODE_BITS:03o}): {path!r}"
+        )
+
+
+def check_probe_binary(
+    path: str,
+    *,
+    allowed_owner_uids: Collection[int] = (PROBE_BIN_OWNER_UID,),
+) -> os.stat_result:
+    """``lstat`` + :func:`check_probe_binary_stat`，返回 ``lstat`` 结果。
+
+    ``lstat`` 失败一律当“不存在/不可达”：dangling symlink 也走这里，错误文案不泄露
+    目标是否存在。执行性另用 ``os.access(X_OK)`` 确认（与旧行为一致；以 root
+    运行时它等价于“任意可执行位”）。
+    """
+
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ConfigError(f"probe binary not found: {path!r}") from None
+    except OSError as exc:
+        raise ConfigError(f"probe binary is not accessible: {path!r} ({exc})") from exc
+    check_probe_binary_stat(
+        path,
+        mode=info.st_mode,
+        uid=info.st_uid,
+        nlink=info.st_nlink,
+        allowed_owner_uids=allowed_owner_uids,
+    )
+    if not os.access(path, os.X_OK):
+        # 非 root 运行（CI/开发机）时可能因属组/其他位缺失而不可执行：仍然拒绝。
+        raise ConfigError(f"probe binary is not executable: {path!r}")
+    return info
+
+
 @dataclass(frozen=True)
 class Settings:
     socket_path: str = SOCKET_PATH_DEFAULT
@@ -107,6 +220,8 @@ class Settings:
     allowed_gid_spec: str = ALLOWED_USER_DEFAULT
     allow_root: bool = True
     probe_bin: str = PROBE_BIN_DEFAULT
+    # 测试用放宽：只在非 root 运行时允许“当前 euid 拥有”的 probe_bin（见模块 docstring）。
+    probe_bin_allow_nonroot: bool = False
     config_dir: str = CONFIG_DIR
     config_group: str = CONFIG_GROUP_DEFAULT
     allow_config_apply: bool = True
@@ -133,6 +248,11 @@ class Settings:
         if "HELPER_ALLOW_UPGRADE" in source:
             allow_upgrade = _parse_bool(
                 source["HELPER_ALLOW_UPGRADE"], name="HELPER_ALLOW_UPGRADE"
+            )
+        allow_nonroot_probe_bin = defaults.probe_bin_allow_nonroot
+        if PROBE_BIN_ALLOW_NONROOT_ENV in source:
+            allow_nonroot_probe_bin = _parse_bool(
+                source[PROBE_BIN_ALLOW_NONROOT_ENV], name=PROBE_BIN_ALLOW_NONROOT_ENV
             )
         max_frame = defaults.max_frame_bytes
         if "HELPER_MAX_FRAME_BYTES" in source:
@@ -166,6 +286,7 @@ class Settings:
                 source.get("HELPER_ALLOW_ROOT", "1"), name="HELPER_ALLOW_ROOT"
             ),
             probe_bin=source.get("HELPER_PROBE_BIN", defaults.probe_bin),
+            probe_bin_allow_nonroot=allow_nonroot_probe_bin,
             config_group=source.get("HELPER_CONFIG_GROUP", defaults.config_group),
             allow_config_apply=allow_config_apply,
             allow_restart=allow_restart,
@@ -203,6 +324,11 @@ class Settings:
         except PeerLookupError as exc:
             raise ConfigError(f"HELPER_CONFIG_GROUP: {exc}") from exc
 
+    def probe_bin_owner_uids(self) -> frozenset[int]:
+        """probe 二进制允许的属主 uid 集合（生产恒为 ``{0}``）。"""
+
+        return probe_bin_allowed_owner_uids(allow_nonroot=self.probe_bin_allow_nonroot)
+
     def validate(self) -> None:
         """结构性校验 + 依赖可执行性校验。不创建任何文件。"""
 
@@ -229,10 +355,8 @@ class Settings:
             )
         if not os.path.isabs(self.probe_bin):
             raise ConfigError(f"HELPER_PROBE_BIN must be absolute, got {self.probe_bin!r}")
-        if not os.path.isfile(self.probe_bin):
-            raise ConfigError(f"probe binary not found: {self.probe_bin!r}")
-        if not os.access(self.probe_bin, os.X_OK):
-            raise ConfigError(f"probe binary is not executable: {self.probe_bin!r}")
+        # lstat 级校验：普通文件 + 单链接 + root 所有 + 组/其他不可写（DESIGN §8）。
+        check_probe_binary(self.probe_bin, allowed_owner_uids=self.probe_bin_owner_uids())
         if self.allow_restart and not os.access(SYSTEMCTL_BIN, os.X_OK):
             raise ConfigError(f"HELPER_ALLOW_RESTART=1 but {SYSTEMCTL_BIN} is not executable")
         if self.log_level not in LOG_LEVELS:
@@ -267,7 +391,10 @@ __all__ = [
     "DRAFTS_DIR",
     "MAX_ARTIFACT_BYTES",
     "MAX_ARTIFACT_PATH_CHARS",
+    "PROBE_BIN_ALLOW_NONROOT_ENV",
     "PROBE_BIN_DEFAULT",
+    "PROBE_BIN_FORBIDDEN_MODE_BITS",
+    "PROBE_BIN_OWNER_UID",
     "PROBE_UNIT",
     "RELEASES_DIR",
     "REVISIONS_DIR",
@@ -277,4 +404,7 @@ __all__ = [
     "UPGRADE_STATE_DIR",
     "ConfigError",
     "Settings",
+    "check_probe_binary",
+    "check_probe_binary_stat",
+    "probe_bin_allowed_owner_uids",
 ]

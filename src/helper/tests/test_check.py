@@ -35,6 +35,7 @@ MANAGED_ENV = (
     "HELPER_ALLOWED_GID",
     "HELPER_ALLOW_ROOT",
     "HELPER_PROBE_BIN",
+    "HELPER_PROBE_BIN_ALLOW_NONROOT",
     "HELPER_ALLOW_RESTART",
     "HELPER_ALLOW_CONFIG_APPLY",
     "HELPER_ALLOW_UPGRADE",
@@ -70,6 +71,9 @@ def valid_env(
     monkeypatch.setenv("HELPER_ALLOWED_GID", str(os.getgid()))
     monkeypatch.setenv("HELPER_CONFIG_GROUP", str(os.getgid()))
     monkeypatch.setenv("HELPER_PROBE_BIN", str(probe_stub))
+    # CI/开发机不是 root：替身二进制由 runner 自己拥有。生产不得设这个开关
+    # （helper 以 root 运行时它也是空操作），见 test_probe_bin.py。
+    monkeypatch.setenv("HELPER_PROBE_BIN_ALLOW_NONROOT", "1")
     yield socket_path
 
 
@@ -198,6 +202,7 @@ def test_settings_defaults_are_conservative() -> None:
     assert settings.allow_restart is False
     assert settings.allow_config_apply is True
     assert settings.allow_upgrade is False
+    assert settings.probe_bin_allow_nonroot is False
     assert settings.config_group == "probe"
     assert settings.config_dir == CONFIG_DIR
     assert settings.max_frame_bytes == 64 * 1024
@@ -217,6 +222,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     monkeypatch.setenv("HELPER_CONFIG_GROUP", str(os.getgid()))
     monkeypatch.setenv("HELPER_LOG_LEVEL", "debug")
     monkeypatch.setenv("HELPER_PROBE_BIN", str(probe_stub))
+    monkeypatch.setenv("HELPER_PROBE_BIN_ALLOW_NONROOT", "1")
     settings = Settings.from_env()
     assert settings.max_frame_bytes == 2048
     assert settings.request_timeout_s == 1.5
@@ -224,6 +230,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
     assert settings.allow_root is False
     assert settings.allow_config_apply is False
     assert settings.allow_upgrade is True
+    assert settings.probe_bin_allow_nonroot is True
     assert settings.config_group == str(os.getgid())
     assert settings.log_level == "DEBUG"
 
@@ -234,6 +241,7 @@ def test_from_env_parses_overrides(monkeypatch: pytest.MonkeyPatch, probe_stub: 
         ("HELPER_ALLOW_RESTART", "2"),
         ("HELPER_ALLOW_CONFIG_APPLY", "2"),
         ("HELPER_ALLOW_UPGRADE", "2"),
+        ("HELPER_PROBE_BIN_ALLOW_NONROOT", "maybe"),
         ("HELPER_MAX_FRAME_BYTES", "abc"),
         ("HELPER_MAX_FRAME_BYTES", "1048577"),
         ("HELPER_REQUEST_TIMEOUT_S", "nan"),
@@ -285,6 +293,7 @@ def test_validate_checks_systemctl_only_when_restart_is_enabled(
 ) -> None:
     settings = Settings(
         probe_bin=str(probe_stub),
+        probe_bin_allow_nonroot=True,
         socket_path=str(short_dir / "h.sock"),
         allowed_uid_spec=str(os.getuid()),
         allowed_gid_spec=str(os.getgid()),
@@ -364,6 +373,7 @@ def test_describe_tolerates_an_unresolvable_group(short_dir: Path, probe_stub: P
 def test_validate_rejects_an_unresolvable_config_group(short_dir: Path, probe_stub: Path) -> None:
     settings = Settings(
         probe_bin=str(probe_stub),
+        probe_bin_allow_nonroot=True,
         socket_path=str(short_dir / "h.sock"),
         allowed_uid_spec=str(os.getuid()),
         allowed_gid_spec=str(os.getgid()),

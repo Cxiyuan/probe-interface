@@ -62,6 +62,8 @@ UNIT=probe-helper.service
 PROBE_UNIT=probe.service
 HELPER_USER=probe-ui
 PROBE_BIN=/usr/local/bin/probe
+# 测试用放宽开关（CI/开发机）：生产部署不得开启，见 section 0b。
+PROBE_BIN_ALLOW_NONROOT_NAME=HELPER_PROBE_BIN_ALLOW_NONROOT
 CONFIG_PATH=/xbits/etc/probe.json
 CONFIG_GROUP=""
 HELPER_BIN=/opt/probe-helper/venv/bin/probe-helper
@@ -79,7 +81,6 @@ SOCKET_SET=0
 USER_SET=0
 PROBE_BIN_SET=0
 CONFIG_GROUP_SET=0
-HELPER_BIN_SET=0
 
 PYTHON=""
 TMPDIR_RUN=""
@@ -162,7 +163,8 @@ usage() {
   --yes                 跳过危险动作的交互确认（仅用于一次性验收机）
   --verbose             打印每个请求/响应的摘要
   --self-test           只跑纯函数自检（ReadWritePaths 变体/双路径/信任根边界/加固判定/
-                        restart 结论/备份目录/API URL，不需要 root；CI 与本地都能跑）
+                        restart 结论/备份目录/API URL/config.target 与 ExecStart 比较，
+                        不需要 root；CI 与本地都能跑）
   -h, --help            显示本帮助
 
 退出码：0 无 FAIL；1 至少一个 FAIL；2 用法或前置条件错误。
@@ -273,7 +275,6 @@ while [ "$#" -gt 0 ]; do
         --helper-bin)
             [ "$#" -ge 2 ] || die "--helper-bin 需要一个值"
             HELPER_BIN="$2"
-            HELPER_BIN_SET=1
             shift 2
             ;;
         --env-file)
@@ -423,10 +424,10 @@ if [ "$CONFIG_GROUP_SET" -eq 0 ]; then
     if [ -n "$value" ]; then CONFIG_GROUP="$value"; fi
 fi
 
-if [ "$HELPER_BIN_SET" -eq 0 ] && [ ! -x "$HELPER_BIN" ]; then
-    value=$(command -v probe-helper 2>/dev/null || true)
-    if [ -n "$value" ]; then HELPER_BIN="$value"; fi
-fi
+# S3：不再从 PATH 里找 probe-helper（`command -v probe-helper`）。那会把一台状态
+# 未知的开发机上的同名脚本当成被测二进制，而它跟 systemd 实际启动的可能完全不是
+# 同一个文件；现在只认 --helper-bin 或默认路径，不可执行一律 FAIL（允许显式
+# --skip-helper-check 降级，但那不算验收）。
 
 # ---------------------------------------------------------------------------
 # 权限/命名解析（用 python 处理 “名字或数字” 的两种写法）
@@ -691,6 +692,106 @@ sha256_file() {
 }
 
 # ---------------------------------------------------------------------------
+# 部署路径比较（S2/S3）：canonicalize 后再比。
+# 不 canon 就可能把 `/x/x/` 与 `/x/x`、带 `..` 的路径，或部署里常见的符号链接，
+# 当成“不同的东西”报假 FAIL，也可能反过来把两个不同的文件验成 PASS。
+# `realpath -m` 允许叶子不存在（配置可能还没落地）；不支持时退回逐字比较。
+# ---------------------------------------------------------------------------
+
+canonical_path() {  # $1=路径
+    local value="$1" resolved=""
+    if [ -z "$value" ]; then
+        printf ''
+        return 0
+    fi
+    if resolved=$(realpath -m -- "$value" 2>/dev/null); then
+        printf '%s' "$resolved"
+        return 0
+    fi
+    if resolved=$(realpath -e -- "$value" 2>/dev/null); then
+        printf '%s' "$resolved"
+        return 0
+    fi
+    printf '%s' "$value"
+}
+
+same_path() {  # $1 $2：canonicalize 之后是否同一路径
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    [ "$(canonical_path "$1")" = "$(canonical_path "$2")" ]
+}
+
+# `systemctl show -p ExecStart` 形如
+#   { path=/opt/probe-helper/venv/bin/probe-helper ; argv[]=/opt/... ; ... }
+# 取第一个 `path=` 字段；解析不出来就返回非 0（调用方必须 FAIL，不能猜）。
+exec_start_path() {  # $1=ExecStart 值串
+    local rest="$1" token
+    while [ -n "$rest" ]; do
+        token=${rest%%;*}
+        if [ "$token" = "$rest" ]; then
+            rest=""
+        else
+            rest=${rest#*;}
+        fi
+        token=${token#"${token%%[![:space:]]*}"}
+        token=${token#\{}   # 第一个字段是 `{ path=...`
+        token=${token#"${token%%[![:space:]]*}"}
+        token=${token%"${token##*[![:space:]]}"}
+        case "$token" in
+            path=*)
+                printf '%s' "${token#path=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# ExecStart 与 --helper-bin 必须指向**同一个可执行文件**（S3）：否则脚本 section 0
+# 自检的是另一个二进制，整份验收都不成立。优先比 realpath（部署常用符号链接），
+# realpath 不可用/悬空时退回逐字比较。
+helper_path_verdict() {  # $1=ExecStart 解析出的路径 $2=--helper-bin
+    local actual="$1" expected="$2" real_actual="" real_expected=""
+    if [ -z "$actual" ]; then
+        printf 'missing'
+        return 0
+    fi
+    if [ -z "$expected" ]; then
+        printf 'missing-helper'
+        return 0
+    fi
+    if [ "$actual" = "$expected" ]; then
+        printf 'match'
+        return 0
+    fi
+    real_actual=$(realpath -e -- "$actual" 2>/dev/null || true)
+    real_expected=$(realpath -e -- "$expected" 2>/dev/null || true)
+    if [ -n "$real_actual" ] && [ -n "$real_expected" ] \
+        && [ "$real_actual" = "$real_expected" ]; then
+        printf 'match'
+        return 0
+    fi
+    printf 'mismatch'
+}
+
+# config.target 必须存在且与 --config 指向同一个文件（S2）：空值/不一致都 FAIL。
+# 旧实现在非 --apply-test 模式只 warn，等于把“验的不是 apply 落点”也报成验收通过。
+config_target_verdict() {  # $1=config.target $2=--config
+    if [ -z "$1" ]; then
+        printf 'missing'
+        return 0
+    fi
+    if [ -z "$2" ]; then
+        printf 'missing-config'
+        return 0
+    fi
+    if same_path "$1" "$2"; then
+        printf 'match'
+        return 0
+    fi
+    printf 'mismatch'
+}
+
+# ---------------------------------------------------------------------------
 # k. helper --check 自检（同时给后续检查提供部署期望值）
 # ---------------------------------------------------------------------------
 
@@ -747,13 +848,24 @@ check_helper_selfcheck() {
     pass "helper --check 退出 0"
     assert_json_eq "socket 路径与脚本一致" "$CHECK_JSON" "socket.path" "$SOCKET_PATH"
     HELPER_TARGET=$(get_field "config.target" "$CHECK_JSON")
-    if [ -n "$HELPER_TARGET" ] && [ "$HELPER_TARGET" != "$CONFIG_PATH" ]; then
-        if [ "$APPLY_TEST" -eq 1 ]; then
-            fail "config.apply 固定落点是 $HELPER_TARGET，但 --config=$CONFIG_PATH；apply 验收会拒绝执行"
-        else
-            warn "--config=$CONFIG_PATH 与 apply 固定落点 $HELPER_TARGET 不同（只影响 validate 验收）"
-        fi
-    fi
+    # S2：config.target 是 apply/rollback 的固定落点，必须存在且与 --config 指向同一个
+    # 文件。空值/不一致一律 FAIL（旧实现在非 --apply-test 模式只 warn，等于没验）。
+    case "$(config_target_verdict "$HELPER_TARGET" "$CONFIG_PATH")" in
+        match)
+            pass "config.target 与 --config 指向同一个文件（$HELPER_TARGET）"
+            ;;
+        missing)
+            fail "helper --check 缺少 config.target：apply/rollback 的固定落点无法验收"
+            note "helper --check 的 config.target 由 CONFIG_TARGET 常量提供；缺失说明二进制版本不对。"
+            ;;
+        missing-config)
+            fail "--config 为空：无法与 apply 固定落点 $HELPER_TARGET 比较"
+            ;;
+        *)
+            fail "config.target=$HELPER_TARGET 与 --config=$CONFIG_PATH 不是同一个文件（canonicalize 后仍不同）"
+            note "验收必须作用于 apply 写的那份配置；请改成 --config=$HELPER_TARGET 后重跑。"
+            ;;
+    esac
     if [ "$PROBE_BIN_SET" -eq 1 ]; then
         assert_json_eq "probe 二进制与 --probe-bin 一致" "$CHECK_JSON" "probe.bin" "$PROBE_BIN"
     else
@@ -814,6 +926,150 @@ check_helper_selfcheck() {
     fi
     note "apply_enabled=$APPLY_ENABLED restart_enabled=$RESTART_ENABLED upgrade_enabled=$UPGRADE_ENABLED allow_root=$ALLOW_ROOT"
     note "max_content_bytes=${MAX_CONTENT_BYTES:-?} revisions=$REVISIONS_DIR drafts=$DRAFTS_DIR"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 0b. probe_bin 文件安全（QA S3：lstat / 属主 / 权限 / 链接数）
+#
+# helper 以 **root** 执行 probe_bin：它必须由 root 拥有、单链接、组/其他不可写。
+# 只看 `-x` 会让下面这些部署通过验收：
+#   * 符号链接 / 悬空链接（实际执行的是另一个文件）；
+#   * 硬链接（第二个名字在 BFF/本地用户可写的目录，校验与执行的不是同一份字节）；
+#   * 组/其他可写的文件（同组用户/任何本地用户都能改掉 root 将要执行的二进制）。
+# helper 启动时已经用 lstat 拒绝它们（settings.check_probe_binary）；这里独立再判
+# 一次：`--skip-helper-check` 时也要能发现问题，且不依赖 helper 二进制在不在。
+# stat 不带 -L 就是 lstat（GNU coreutils），所以符号链接看到的是链接本身。
+# ---------------------------------------------------------------------------
+
+# 纯函数：S_IFMT 数值（`stat -c '%f'` 的高 4 位）→ 类型名。
+file_type_name() {  # $1=S_IFMT 数值
+    case "$1" in
+        1) printf 'fifo' ;;
+        2) printf 'character device' ;;
+        4) printf 'directory' ;;
+        6) printf 'block device' ;;
+        8) printf 'regular file' ;;
+        10) printf 'symbolic link' ;;
+        12) printf 'socket' ;;
+        *) printf 'unknown type (%s)' "$1" ;;
+    esac
+}
+
+# 纯函数：probe_bin 的 lstat 判据。
+#   $1=`stat -c '%f'`（十六进制原始模式，空串=不存在） $2=uid $3=st_nlink
+#   返回 ok|missing|symlink|notfile|nlink|noexec|owner|writable
+probe_bin_verdict() {
+    local raw="$1" uid="$2" nlink="$3" ftype mode
+    [ -n "$raw" ] || { printf 'missing'; return 0; }
+    ftype=$(( (0x$raw >> 12) & 0xF ))
+    mode=$(( 0x$raw & 07777 ))
+    if [ "$ftype" -eq 10 ]; then printf 'symlink'; return 0; fi
+    if [ "$ftype" -ne 8 ]; then printf 'notfile'; return 0; fi
+    if [ "$nlink" != "1" ]; then printf 'nlink'; return 0; fi
+    if [ $(( mode & 0111 )) -eq 0 ]; then printf 'noexec'; return 0; fi
+    if [ "$uid" != "0" ]; then printf 'owner'; return 0; fi
+    if [ $(( mode & 022 )) -ne 0 ]; then printf 'writable'; return 0; fi
+    printf 'ok'
+}
+
+# 纯函数：生产环境不得开启测试用放宽。
+#   $1=env 文件里的值 $2=systemd Environment 里的值 → off|enabled|invalid
+nonroot_override_verdict() {
+    local from_env from_unit
+    from_env=$(normalize_bool "$1")
+    from_unit=$(normalize_bool "$2")
+    if [ "$from_env" = "invalid" ] || [ "$from_unit" = "invalid" ]; then
+        printf 'invalid'
+        return 0
+    fi
+    if [ "$from_env" = "true" ] || [ "$from_unit" = "true" ]; then
+        printf 'enabled'
+        return 0
+    fi
+    printf 'off'
+}
+
+# 从 systemctl show 的 Environment 里取单个键（可能是多行/多条赋值，取最后一条）。
+unit_env_value() {  # $1=键名
+    local raw value
+    raw=$(show_prop "$UNIT" Environment)
+    value=$(printf '%s' "$raw" | tr ' ' '\n' | sed -n "s/^$1=//p" | tail -n 1)
+    printf '%s' "$value"
+}
+
+check_probe_bin() {
+    section "0b. probe_bin 文件安全（lstat/属主/权限/链接数）"
+    local raw="" uid="" nlink="" mode ftype verdict
+    case "$PROBE_BIN" in
+        /*) ;;
+        *)
+            fail "probe_bin 必须是绝对路径：$PROBE_BIN"
+            return 0
+            ;;
+    esac
+    if [ -e "$PROBE_BIN" ] || [ -L "$PROBE_BIN" ]; then
+        raw=$(stat -c '%f' "$PROBE_BIN" 2>/dev/null || true)
+        uid=$(stat -c '%u' "$PROBE_BIN" 2>/dev/null || true)
+        nlink=$(stat -c '%h' "$PROBE_BIN" 2>/dev/null || true)
+    fi
+    ftype=$(( (0x${raw:-0} >> 12) & 0xF ))
+    mode=$(( 0x${raw:-0} & 07777 ))
+    verdict=$(probe_bin_verdict "$raw" "$uid" "$nlink")
+    case "$verdict" in
+        ok)
+            pass "probe_bin lstat：普通文件 0$(printf '%o' "$mode") root:root nlink=1（$PROBE_BIN）"
+            ;;
+        missing)
+            fail "probe_bin 不存在或不可 lstat：$PROBE_BIN（装 probe 或用 --probe-bin/HELPER_PROBE_BIN 对齐）"
+            ;;
+        symlink)
+            fail "probe_bin 是符号链接：$PROBE_BIN（helper 会拒绝启动；必须是真文件）"
+            ;;
+        notfile)
+            fail "probe_bin 不是普通文件（$(file_type_name "$ftype")）：$PROBE_BIN"
+            ;;
+        nlink)
+            fail "probe_bin 是硬链接（st_nlink=${nlink:-?}，要求 1）：$PROBE_BIN"
+            note "第二个名字可能在 BFF/本地用户可写的目录：校验的字节与执行的字节会分叉。"
+            ;;
+        noexec)
+            fail "probe_bin 没有可执行位（mode 0$(printf '%o' "$mode")）：$PROBE_BIN"
+            ;;
+        owner)
+            fail "probe_bin 属主不是 root（uid=${uid:-?}）：$PROBE_BIN（chown root:root 后重试）"
+            ;;
+        writable)
+            fail "probe_bin 组/其他可写（mode 0$(printf '%o' "$mode")）：$PROBE_BIN"
+            note "任何本地用户都能改写 root 将要执行的二进制：chown root:root + chmod 0755/0750。"
+            ;;
+        *)
+            fail "probe_bin 判定未知（verdict=$verdict）：$PROBE_BIN"
+            ;;
+    esac
+    if [ "$verdict" = "ok" ]; then
+        note "stat：$(stat -c '%a %U %G %h' "$PROBE_BIN" 2>/dev/null || true)（权限 属主 属组 链接数）"
+    fi
+    # 测试用放宽开关：生产不得开启。helper 以 root 运行时它本身是空操作（只看 root
+    # 拥有的二进制），但写进部署就说明“这台机器在用 CI/开发机的假设”。
+    local env_value unit_value override
+    env_value=$(env_file_value "$PROBE_BIN_ALLOW_NONROOT_NAME" || true)
+    unit_value=$(unit_env_value "$PROBE_BIN_ALLOW_NONROOT_NAME")
+    override=$(nonroot_override_verdict "$env_value" "$unit_value")
+    case "$override" in
+        off)
+            pass "生产未开启 $PROBE_BIN_ALLOW_NONROOT_NAME（测试用放宽）"
+            ;;
+        invalid)
+            fail "$PROBE_BIN_ALLOW_NONROOT_NAME 的值无法解析（只接受 0/1/true/false/yes/no/on/off）"
+            ;;
+        *)
+            fail "生产环境开启了 $PROBE_BIN_ALLOW_NONROOT_NAME（env 文件='${env_value:-<未设置>}' systemd='${unit_value:-<未设置>}'）：只允许 CI/开发机"
+            ;;
+    esac
+    if [ "$HELPER_CHECK_RAN" -eq 0 ]; then
+        note "helper --check 未运行：本节的 lstat 判据由脚本独立完成（不依赖 helper 二进制）。"
+    fi
     return 0
 }
 
@@ -1503,6 +1759,31 @@ check_unit() {
     else
         fail "unit $UNIT LoadState=${load:-<空>}（期望 loaded）"
     fi
+    # S3：ExecStart 必须就是脚本 section 0 自检的那个二进制。不对的话，后面所有
+    # “helper --check / 开关 / 动作清单”验的都是另一个程序，整份验收不成立。
+    local exec_start exec_path verdict
+    exec_start=$(show_prop "$UNIT" ExecStart)
+    exec_path=""
+    if ! exec_path=$(exec_start_path "$exec_start"); then
+        exec_path=""
+    fi
+    verdict=$(helper_path_verdict "$exec_path" "$HELPER_BIN")
+    case "$verdict" in
+        match)
+            pass "unit $UNIT ExecStart 与 --helper-bin 指向同一个文件（$exec_path）"
+            ;;
+        missing)
+            fail "unit $UNIT 的 ExecStart 无法解析（${exec_start:-<空>}）"
+            note "期望形如 { path=/opt/probe-helper/venv/bin/probe-helper ; argv[]=... }。"
+            ;;
+        missing-helper)
+            fail "--helper-bin 为空：无法与 unit $UNIT 的 ExecStart 比较"
+            ;;
+        *)
+            fail "unit $UNIT 的 ExecStart=$exec_path 与 --helper-bin=$HELPER_BIN 不是同一个文件"
+            note "section 0 自检的二进制必须就是 systemd 实际启动的那个；用 --helper-bin=$exec_path 重跑。"
+            ;;
+    esac
     note "以下加固项读自 systemctl show 的**合并后生效值**（主单元 + 所有 drop-in）"
     local kind prop expected
     while IFS='|' read -r kind prop expected; do
@@ -2008,7 +2289,15 @@ check_apply() {
         return 0
     fi
 
-    if [ -n "$HELPER_TARGET" ] && [ "$HELPER_TARGET" != "$CONFIG_PATH" ]; then
+    if [ -z "$HELPER_TARGET" ]; then
+        if [ "$HELPER_CHECK_RAN" -eq 0 ]; then
+            skip "config.target 未知（helper --check 未运行），拒绝写盘"
+        else
+            fail "helper --check 未提供 config.target，拒绝执行 apply 验收"
+        fi
+        return 0
+    fi
+    if ! same_path "$HELPER_TARGET" "$CONFIG_PATH"; then
         fail "config.apply 固定写 $HELPER_TARGET，与 --config=$CONFIG_PATH 不同，拒绝执行"
         return 0
     fi
@@ -2482,6 +2771,32 @@ run_self_test() {
     self_test_contains "不匹配：上级目录" "$value" "/usr/local" no
     self_test_contains "不匹配：未列出的路径" "$value" "$UPDATES_DIR_PROTOCOL" no
 
+    # ---- config.target / ExecStart（S2/S3：canonicalize 后比较，缺值/不一致都 FAIL） ----
+    self_test_expect "config.target：空值 → missing" \
+        "$(config_target_verdict '' '/xbits/etc/probe.json')" "missing"
+    self_test_expect "config.target：--config 为空 → missing-config" \
+        "$(config_target_verdict '/xbits/etc/probe.json' '')" "missing-config"
+    self_test_expect "config.target：完全相同 → match" \
+        "$(config_target_verdict '/xbits/etc/probe.json' '/xbits/etc/probe.json')" "match"
+    self_test_expect "config.target：不同文件 → mismatch" \
+        "$(config_target_verdict '/xbits/etc/probe.json' '/xbits/etc/backup.json')" "mismatch"
+    self_test_expect "ExecStart：取 path= 字段" \
+        "$(exec_start_path '{ path=/opt/probe-helper/venv/bin/probe-helper ; argv[]=/opt/probe-helper/venv/bin/probe-helper ; ignore_errors=no }')" \
+        "/opt/probe-helper/venv/bin/probe-helper"
+    self_test_expect "ExecStart：空串无法解析" \
+        "$(exec_start_path '' && printf parsed || printf bad)" "bad"
+    self_test_expect "ExecStart：没有 path= 字段 → 无法解析" \
+        "$(exec_start_path '{ argv[]=/x ; ignore_errors=no }' && printf parsed || printf bad)" "bad"
+    self_test_expect "helper 路径：逐字一致 → match" \
+        "$(helper_path_verdict '/opt/probe-helper/venv/bin/probe-helper' '/opt/probe-helper/venv/bin/probe-helper')" \
+        "match"
+    self_test_expect "helper 路径：ExecStart 为空 → missing" \
+        "$(helper_path_verdict '' '/opt/x')" "missing"
+    self_test_expect "helper 路径：--helper-bin 为空 → missing-helper" \
+        "$(helper_path_verdict '/opt/x' '')" "missing-helper"
+    self_test_expect "helper 路径：不同文件 → mismatch" \
+        "$(helper_path_verdict '/opt/a/probe-helper' '/opt/b/probe-helper')" "mismatch"
+
     # 信任根边界：releases 可以放开，状态目录本身/updates/上级一律不行。
     local path expected actual
     while IFS='|' read -r path expected; do
@@ -2542,6 +2857,26 @@ EOF
         actual=no
     fi
     self_test_expect "坏 drop-in：整目录被判冲突" "$actual" "yes"
+
+    # ---- probe_bin 文件安全（QA S3：symlink/硬链接/FIFO/属主/权限位） ----
+    # 入参就是 `stat -c '%f'` 的十六进制原始模式：不用 chown/root 也能守住判定。
+    self_test_expect "probe_bin：0755 root 单链接 → ok" "$(probe_bin_verdict 81ed 0 1)" "ok"
+    self_test_expect "probe_bin：0750 root 单链接 → ok" "$(probe_bin_verdict 81e8 0 1)" "ok"
+    self_test_expect "probe_bin：符号链接 → symlink" "$(probe_bin_verdict a1ff 0 1)" "symlink"
+    self_test_expect "probe_bin：FIFO → notfile" "$(probe_bin_verdict 11ed 0 1)" "notfile"
+    self_test_expect "probe_bin：目录 → notfile" "$(probe_bin_verdict 41ed 0 2)" "notfile"
+    self_test_expect "probe_bin：硬链接 → nlink" "$(probe_bin_verdict 81ed 0 2)" "nlink"
+    self_test_expect "probe_bin：无执行位 → noexec" "$(probe_bin_verdict 81a4 0 1)" "noexec"
+    self_test_expect "probe_bin：非 root 属主 → owner" "$(probe_bin_verdict 81ed 1000 1)" "owner"
+    self_test_expect "probe_bin：组可写 → writable" "$(probe_bin_verdict 81f5 0 1)" "writable"
+    self_test_expect "probe_bin：其他可写 → writable" "$(probe_bin_verdict 81f7 0 1)" "writable"
+    self_test_expect "probe_bin：stat 为空 → missing" "$(probe_bin_verdict '' '' '')" "missing"
+    self_test_expect "probe_bin：类型名 10 → symbolic link" "$(file_type_name 10)" "symbolic link"
+    self_test_expect "probe_bin：类型名 1 → fifo" "$(file_type_name 1)" "fifo"
+    self_test_expect "放宽开关：都未设置 → off" "$(nonroot_override_verdict '' '')" "off"
+    self_test_expect "放宽开关：env 文件=1 → enabled" "$(nonroot_override_verdict '1' '')" "enabled"
+    self_test_expect "放宽开关：systemd=yes → enabled" "$(nonroot_override_verdict '' 'yes')" "enabled"
+    self_test_expect "放宽开关：无法解析 → invalid" "$(nonroot_override_verdict 'maybe' '')" "invalid"
 
     # ---- 加固项判定（P1：生效值缺失/放宽都必须 FAIL） ----
     self_test_expect "加固：布尔 yes → ok" "$(hardening_bool_verdict yes)" "ok"
@@ -2615,13 +2950,63 @@ EOF
         "$(path_under_roots /xbits/backup && printf yes || printf no)" "no"
     self_test_expect "备份根白名单：同前缀的兄弟目录不被认作子目录" \
         "$(path_under_roots /var/tmpfoo/x && printf yes || printf no)" "no"
+
+    # ---- probe_bin 真实文件（symlink/硬链接/FIFO/目录；不需要 root） ----
+    # 只在 GNU stat（-c）下跑：BSD stat 没有 %f/%h，非 Linux 开发机跳过这一小段。
+    if stat -c '%f' "$tmp" >/dev/null 2>&1; then
+        local real_file
+        real_file="$tmp/probe-selftest"
+        printf '#!/bin/sh\nexit 0\n' > "$real_file"
+        chmod 755 "$real_file"
+        self_test_expect "probe_bin：真实 0755 普通文件（属主正确时 ok）" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$real_file")" 0 \
+                "$(stat -c '%h' "$real_file")")" "ok"
+        ln -s "$real_file" "$tmp/probe-selftest-link"
+        self_test_expect "probe_bin：真实符号链接被拒" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$tmp/probe-selftest-link")" 0 1)" "symlink"
+        ln "$real_file" "$tmp/probe-selftest-hard"
+        self_test_expect "probe_bin：真实硬链接被拒（st_nlink=2）" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$tmp/probe-selftest-hard")" 0 \
+                "$(stat -c '%h' "$tmp/probe-selftest-hard")")" "nlink"
+        mkdir -p "$tmp/probe-selftest-dir"
+        self_test_expect "probe_bin：真实目录被拒" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$tmp/probe-selftest-dir")" 0 2)" "notfile"
+        if command -v mkfifo >/dev/null 2>&1; then
+            mkfifo "$tmp/probe-selftest-fifo"
+            self_test_expect "probe_bin：真实 FIFO 被拒" \
+                "$(probe_bin_verdict "$(stat -c '%f' "$tmp/probe-selftest-fifo")" 0 1)" "notfile"
+        fi
+        chmod 775 "$real_file"
+        rm -f "$tmp/probe-selftest-hard"
+        self_test_expect "probe_bin：真实 0775 单链接被拒（组可写）" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$real_file")" 0 \
+                "$(stat -c '%h' "$real_file")")" "writable"
+        chmod 644 "$real_file"
+        self_test_expect "probe_bin：真实 0644 被拒（无执行位）" \
+            "$(probe_bin_verdict "$(stat -c '%f' "$real_file")" 0 \
+                "$(stat -c '%h' "$real_file")")" "noexec"
+        # ExecStart 经常写符号链接路径（venv/bin 等）：指向同一文件的链接必须算 match。
+        ln -s "$real_file" "$tmp/probe-helper-link"
+        self_test_expect "helper 路径：符号链接指同一文件 → match" \
+            "$(helper_path_verdict "$tmp/probe-helper-link" "$real_file")" "match"
+        if realpath -m -- /usr/local/bin >/dev/null 2>&1; then
+            self_test_expect "config.target：'.' 段/尾随斜杠仍算同一文件" \
+                "$(config_target_verdict '/xbits/etc/probe.json' '/xbits/etc/./probe.json')" "match"
+            self_test_expect "config.target：'..' 段解析后不同文件 → mismatch" \
+                "$(config_target_verdict '/xbits/etc/probe.json' '/xbits/etc/../probe.json')" "mismatch"
+        else
+            printf '[skip] config.target canonicalize 断言（本机 realpath 不支持 -m）\n'
+        fi
+    else
+        printf '[skip] probe_bin 真实文件断言（本机 stat 不支持 -c，非 GNU coreutils）\n'
+    fi
     rm -rf "$tmp"
 
     if [ "$SELF_TEST_FAILED" -ne 0 ]; then
-        printf '\n自检失败：ReadWritePaths 比较、信任根边界、加固判定、restart 结论、备份目录或 API URL 有问题\n'
+        printf '\n自检失败：ReadWritePaths 比较、信任根边界、加固判定、restart 结论、备份目录、API URL、probe_bin 判据或 config.target/ExecStart 比较有问题\n'
         return 1
     fi
-    printf '\n自检通过：ReadWritePaths 变体/双路径/信任根边界/加固判定/restart 结论/备份目录/API URL\n'
+    printf '\n自检通过：ReadWritePaths 变体/双路径/信任根边界/加固判定/restart 结论/备份目录/API URL/probe_bin 判据/config.target+ExecStart 比较\n'
     return 0
 }
 
@@ -2659,6 +3044,8 @@ load_helper_env
 # 是文件事实，helper 二进制缺失时依然要判（S3-1）。
 resolve_upgrade_switch
 check_helper_selfcheck
+# probe_bin 的 lstat 判据独立于 helper --check（`--skip-helper-check` 时也要跑）。
+check_probe_bin
 
 if [ -z "$EXPECTED_UID" ]; then
     EXPECTED_UID=$(resolve_uid_spec "$HELPER_USER")

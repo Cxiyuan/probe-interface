@@ -240,6 +240,26 @@ def test_verify_script_requires_the_helper_by_default() -> None:
     assert "跳过 --check 自检，使用回退期望值" not in script
 
 
+def test_verify_script_pins_the_helper_bin_and_the_config_target() -> None:
+    # QA S2/S3：不再从 PATH 里找 probe-helper（那可能和 systemd 启动的不是同一个）；
+    # helper --check 的 config.target 与 systemd 的 ExecStart 必须与脚本自己验的
+    # 二进制/配置对上，否则整份验收验的是别的东西。
+    script = read(VERIFY)
+    assert 'value=$(command -v probe-helper' not in script
+    assert "exec_start_path()" in script
+    assert "helper_path_verdict()" in script
+    assert "config_target_verdict()" in script
+    assert "canonical_path()" in script
+    assert 'show_prop "$UNIT" ExecStart' in script
+    assert "config.target 与 --config 指向同一个文件" in script
+    assert 'same_path "$HELPER_TARGET" "$CONFIG_PATH"' in script
+    # 自检必须把两条比较写成纯函数断言（CI 跑 --self-test）。
+    assert "config.target：空值 → missing" in script
+    assert "config.target：不同文件 → mismatch" in script
+    assert "ExecStart：取 path= 字段" in script
+    assert "helper 路径：不同文件 → mismatch" in script
+
+
 def test_verify_script_never_falls_back_to_the_default_api_port() -> None:
     # QA P2：配置解析失败时静默回退 8787 会把“没验到”伪装成“验了”。
     script = read(VERIFY)

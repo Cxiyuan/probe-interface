@@ -112,12 +112,18 @@ def test_unknown_actions_are_rejected(config_dir: Path, runner: FakeRunner, acti
     assert runner.calls == []
 
 
-def test_registered_but_undispatched_action_never_restarts(
+@pytest.mark.parametrize("implemented", [True, False], ids=["implemented", "reserved"])
+def test_registered_but_undispatched_action_is_default_denied(
     config_dir: Path,
     runner: FakeRunner,
     monkeypatch: pytest.MonkeyPatch,
+    implemented: bool,
 ) -> None:
-    """登记了但分派链没覆盖时必须显式拒绝，绝不能兜底调用 systemctl restart。"""
+    """登记了但分派链没覆盖：默认拒绝，绝不兜底调用 systemctl restart。
+
+    ``implemented`` 只是 ``--check`` 的展示字段（QA S3）：无论真假，都只能落到
+    “没有分派分支”这条默认拒绝上，不能因为它而提前 501 或跳过参数校验。
+    """
 
     monkeypatch.setitem(
         REGISTRY,
@@ -125,7 +131,7 @@ def test_registered_but_undispatched_action_never_restarts(
         ActionSpec(
             name="config.future",
             params=frozenset(),
-            implemented=True,
+            implemented=implemented,
             description="reserved for a later phase",
         ),
     )
@@ -134,27 +140,7 @@ def test_registered_but_undispatched_action_never_restarts(
         actions.invoke("config.future", {})
     assert excinfo.value.code == "unsupported"
     assert excinfo.value.status == 501
-    assert runner.calls == []
-
-
-def test_registered_but_unimplemented_action_is_unsupported(
-    config_dir: Path,
-    runner: FakeRunner,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setitem(
-        REGISTRY,
-        "config.reserved",
-        ActionSpec(
-            name="config.reserved",
-            params=frozenset(),
-            implemented=False,
-            description="registered only",
-        ),
-    )
-    actions = make_actions(config_dir, runner, allow_restart=True)
-    with pytest.raises(UnsupportedError):
-        actions.invoke("config.reserved", {})
+    assert "no dispatch branch" in excinfo.value.message
     assert runner.calls == []
 
 

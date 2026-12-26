@@ -2,7 +2,8 @@
 
 纪律（改这个文件前先读 DESIGN.md）：
 
-* 只有 ``SPECS`` 里登记的动作可以被调用；未知动作直接 404，不做前缀匹配。
+* 只有 ``SPECS`` 里登记的动作可以被调用；未知动作直接 404，不做前缀匹配。登记了但
+  分派链没覆盖的动作一律 501（默认拒绝），``implemented`` 只用于 ``--check`` 展示。
 * 每个动作的参数集合是固定的；多传一个字段就 400，不“宽容地忽略”。
 * 只允许 ``subprocess.run([argv...])`` 形式：list argv、capture_output、超时硬失败，
   永远不交给 shell 解释（CI 的 privilege guard 会扫这行，换个说法前先读 DESIGN §6）。
@@ -140,10 +141,10 @@ def validate_config_path(
 class ActionSpec:
     """白名单登记项：``params`` 是允许的键集合，``optional`` 是其中可省略的键。
 
-    ``implemented=False`` 的动作**最终**返回 501；本期只有 ``upgrade.probe`` 是这种
-    状态，但它在 ``invoke`` 里有自己的分派：先做入参/路径/校验和校验（错误码可测），
-    全部通过后才 501。因此 ``implemented`` 只用作“这个动作现在能不能用”的展示与
-    兜底，不再是一条“看到 false 就直接拒绝”的捷径。
+    ``implemented`` 只用于 ``--check`` 的展示（``unsupported_actions``）：它**不是**
+    分派逻辑的开关。登记了就必须有分派分支，没覆盖到的动作由 ``invoke`` 末尾的默认
+    拒绝兜底（501），绝不因为 ``implemented=False`` 就跳过入参/路径校验，也绝不
+    兜底去调 restart。本期 ``upgrade.probe`` 就是这种状态：自己的分支先校验、后 501。
     """
 
     name: str
@@ -315,9 +316,8 @@ class Actions:
         # 分派进来先做只读校验（错误码可测），全部通过后才 501，绝不在这里 501 了事。
         if action == "upgrade.probe":
             return self._upgrade_probe(params)
-        if not spec.implemented:
-            raise UnsupportedError(f"action {action!r} is not implemented yet")
-        # 登记了但分派链没覆盖：明确拒绝，绝不兜底调用 restart。
+        # 默认拒绝：登记了但分派链没覆盖（新增动作时忘了加分支）一律 501，
+        # 绝不兜底调用 restart。``implemented`` 不参与判定（QA S3：那条分支不可达）。
         raise UnsupportedError(f"action {action!r} is registered but has no dispatch branch")
 
     def _check_params(self, spec: ActionSpec, params: Mapping[str, Any]) -> None:

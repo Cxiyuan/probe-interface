@@ -9,13 +9,17 @@
 * 校验一律交给 ``probe --check-config``，helper 不复刻配置语义（防漂移）。
 * 备份按内容寻址：``.revisions/<sha256>/probe.json``，只保留最新 20 个；
   ``.revisions`` 与 ``<sha256>`` 都必须是**真目录**（``lstat`` 校验，符号链接一律
-  502），回滚读到的字节必须与目录名（内容哈希）一致，否则 502。
+  502；回滚按名字定位，因此回滚自己也要再判一次），回滚读到的字节必须与目录名
+  （内容哈希）一致，否则 502。列表只跳过“真的不在了”（ENOENT）的条目；EIO/EACCES
+  这类真故障必须 502，不能把不可读的备份目录静默当成“没有历史”。
 * 任何一步失败都不动正式文件：先校验、再备份、最后 replace。
 * 一旦成功 **replace**，后续就没有“能失败的动作”：目录 fsync 与裁剪备份都是
   best-effort，失败只能记日志。配置已经落盘，此时抛 502 会让 BFF 把“写成功”
   当成“没写成功”（QA S1）。
 * 但**备份**的目录 fsync 是 replace **之前**的事，必须 fatal：备份目录项没落盘就
-  去替换正式文件，一旦掉电会同时失去旧内容与回滚点（QA P3）。
+  去替换正式文件，一旦掉电会同时失去旧内容与回滚点（QA P3）。这条也包含
+  “**新建** ``.revisions``/``<sha256>`` 目录项”这一步：新目录要先 fsync 自己与父
+  目录（``os.open`` 打不开也算失败），确认目录项落盘后才允许 replace。
 """
 
 from __future__ import annotations
@@ -243,6 +247,10 @@ class ConfigStore:
         name = self._required_revision(revision)
         backup = os.path.join(self._revisions_dir, name, REVISION_FILE)
         self._require_revisions_root()
+        # 列表会跳过符号链接条目，但回滚是**直接按名字**定位的：少了这一步，一个
+        # 指向 BFF 可写目录的 ``<sha256>`` 符号链接就能把攻击者选定的内容当成
+        # “历史版本”写进正式落点（QA S3）。
+        self._require_revision_dir(name)
         content = self._read_file(backup)
         if content is None:
             raise InvalidParamsError(
@@ -447,8 +455,15 @@ class ConfigStore:
 
         try:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError:
+        except OSError as exc:
+            message = f"cannot open {directory} to fsync it: {exc.strerror or exc}"
+            if fatal:
+                # 打不开目录就**无法确认**目录项落盘。fatal 路径跑在正式 replace
+                # 之前，这里必须当作失败（QA P3）：继续下去就是“目标换了、回滚点
+                # 可能不在”。best-effort 路径（replace 之后）仍只告警。
+                raise UpstreamFailedError(message) from exc
             # 目录 fsync 在少数文件系统上不支持；写入本身已经完成，不因此回滚。
+            LOG.warning("%s (the config was already replaced; continuing)", message)
             return
         try:
             os.fsync(fd)
@@ -466,17 +481,31 @@ class ConfigStore:
         """把 ``content`` 备份到 ``.revisions/<revision>/probe.json``。
 
         返回 ``(路径, 是否新建文件)``；新建的文件在后续失败时需要删掉。
+
+        新建的目录链（``.revisions`` 与 ``<sha256>``）要用 ``_ensure_dir_durable``：
+        目录项先 fsync 自己与父目录，之后才允许调用方 replace 正式文件（QA S3）。
         """
 
         if not is_revision(revision):
             raise UpstreamFailedError(
                 f"refusing to record a non sha256 revision name: {revision!r}"
             )
-        self._ensure_dir(self._revisions_dir)
+        # 新建的目录项必须先落盘：它们跑在正式 replace 之前，掉电丢了 ``.revisions``
+        # 或 ``<sha256>`` 的目录项，就等于“目标换了、回滚点不在”（QA S3）。
+        self._ensure_dir_durable(self._revisions_dir)
         directory = os.path.join(self._revisions_dir, revision)
-        directory_existed = os.path.isdir(directory)
-        self._ensure_dir(directory)
+        directory_existed = self._is_real_dir(directory)
         target = os.path.join(directory, REVISION_FILE)
+        try:
+            self._ensure_dir_durable(directory)
+        except BaseException:
+            # 建目录这一步失败时 **不能** 按名字 unlink：``.revisions/<sha256>`` 可能是
+            # 符号链接（``_ensure_dir`` 正要拒绝它），按路径删文件会穿过链接删掉外部
+            # 目录里的同名文件。只清理“刚建出来、现在确实是真目录”的空壳。
+            if not directory_existed and self._is_real_dir(directory):
+                with contextlib.suppress(OSError):
+                    os.rmdir(directory)
+            raise
         existing = self._read_file(target)
         if existing == content:
             # 内容寻址：同一 revision 只刷新时间戳，否则会被当作最旧条目立刻裁掉。
@@ -534,8 +563,15 @@ class ConfigStore:
             directory = os.path.join(self._revisions_dir, name)
             try:
                 dir_info = os.lstat(directory)
-            except OSError:
+            except FileNotFoundError:
+                # listdir 之后被裁掉/回滚删掉：正常的竞态，不是故障。
                 continue
+            except OSError as exc:
+                # EIO/EACCES 这类故障不能当成“这条不存在”：那会把“读不了备份目录”
+                # 伪装成“历史是空的”，BFF 会据此判定没有可回滚版本（QA S3）。
+                raise UpstreamFailedError(
+                    f"cannot stat {directory}: {exc.strerror or exc}"
+                ) from exc
             if not stat.S_ISDIR(dir_info.st_mode):
                 # lstat 下符号链接是 S_IFLNK：`<sha256>` 必须是真目录，否则
                 # 列表/裁剪/回滚都会跟着别名跑到 .revisions 之外（QA P3）。
@@ -543,12 +579,44 @@ class ConfigStore:
             path = os.path.join(directory, REVISION_FILE)
             try:
                 info = os.lstat(path)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError as exc:
+                raise UpstreamFailedError(
+                    f"cannot stat {path}: {exc.strerror or exc}"
+                ) from exc
             if not stat.S_ISREG(info.st_mode):
                 continue
             entries.append((name, info))
         return entries
+
+    def _require_revision_dir(self, name: str) -> None:
+        """``.revisions/<sha256>`` 必须是真目录：缺失 → 400，符号链接/普通文件 → 502。
+
+        列表/裁剪只看真目录，回滚却按名字直接读文件。攻击者只要把
+        ``.revisions/<sha256>`` 换成指向自己可写目录的符号链接，回滚就会把那边的内容
+        当“历史版本”写进 ``/xbits/etc/probe.json``——所以最后一道判据必须在这里。
+        """
+
+        directory = os.path.join(self._revisions_dir, name)
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError as exc:
+            raise InvalidParamsError(
+                f"unknown revision {name}: no backup under {self._revisions_dir}"
+            ) from exc
+        except OSError as exc:
+            raise UpstreamFailedError(
+                f"cannot stat {directory}: {exc.strerror or exc}"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise UpstreamFailedError(
+                f"refusing to roll back from a symlinked revision directory: {directory}"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise UpstreamFailedError(
+                f"refusing to use a non directory path: {directory}"
+            )
 
     def _require_revisions_root(self) -> None:
         """``.revisions`` 必须是真目录（或缺席）：符号链接/普通文件一律 502。
@@ -756,6 +824,56 @@ class ConfigStore:
             raise UpstreamFailedError(f"cannot stat {path}: {exc.strerror or exc}") from exc
         if not stat.S_ISDIR(info.st_mode):
             raise UpstreamFailedError(f"refusing to use a non directory path: {path}")
+
+    @classmethod
+    def _ensure_dir_durable(cls, path: str) -> None:
+        """建目录（缺哪层建哪层），并 fsync **本次新建**的目录项与父目录。
+
+        只 fsync 新建的层：已存在的目录早就落盘了，多一次 fsync 只会拉长 apply 的
+        临界区。任何一次 fsync（含 ``os.open``）失败都 fatal——调用方是备份路径，跑在
+        正式 replace **之前**（QA P3）。
+        """
+
+        created = cls._missing_dirs(path)
+        cls._ensure_dir(path)
+        for directory in created:
+            # 目录本身（mode 等元数据）与它的父目录（新目录项）都要落盘。
+            cls._fsync_dir(directory, fatal=True)
+            cls._fsync_dir(os.path.dirname(directory) or "/", fatal=True)
+
+    @staticmethod
+    def _missing_dirs(path: str) -> list[str]:
+        """``path`` 上本次需要新建的目录层，从最浅到最深。"""
+
+        missing: list[str] = []
+        current = path
+        while True:
+            try:
+                os.lstat(current)
+                break
+            except FileNotFoundError:
+                missing.append(current)
+            except OSError as exc:
+                raise UpstreamFailedError(
+                    f"cannot stat {current}: {exc.strerror or exc}"
+                ) from exc
+            parent = os.path.dirname(current)
+            if not parent or parent == current:
+                break
+            current = parent
+        missing.reverse()
+        return missing
+
+    @staticmethod
+    def _is_real_dir(path: str) -> bool:
+        """``lstat`` 级判断：符号链接指向目录也**不算**目录（与 ``_ensure_dir`` 一致）。"""
+
+        try:
+            return stat.S_ISDIR(os.lstat(path).st_mode)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise UpstreamFailedError(f"cannot stat {path}: {exc.strerror or exc}") from exc
 
     @staticmethod
     def _require_dir(path: str) -> None:

@@ -147,6 +147,9 @@ jobs:
           # 生产默认组是 probe；runner 上没有这个组，按部署方式显式覆盖
           export HELPER_CONFIG_GROUP="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
+          # 替身二进制由非 root 的 runner 所有：只在 CI/开发机打开这个**仅非 root
+          # 生效**的放宽开关（helper 以 root 跑时它不起作用，见 settings.py）。
+          export HELPER_PROBE_BIN_ALLOW_NONROOT=1
           python -m probe_helper --check > "${RUNNER_TEMP}/helper-check.json"
           jq -e --arg uid "$(id -u)" --arg gid "$(id -g)" '.status == "ok"
                  and .socket.mode == "0660"
@@ -183,6 +186,32 @@ jobs:
             echo "an unknown HELPER_CONFIG_GROUP must be rejected" >&2
             exit 1
           fi
+          # probe_bin 的 lstat 判据必须真的生效（负例）：非 root 属主、组可写、
+          # 符号链接、硬链接都要让 --check 退出 2，而不是“有 -x 就放行”。
+          if HELPER_PROBE_BIN_ALLOW_NONROOT=0 python -m probe_helper --check; then
+            echo "a non-root-owned probe binary must be rejected without the override" >&2
+            exit 1
+          fi
+          chmod 0775 "${RUNNER_TEMP}/probe-stub"
+          if python -m probe_helper --check; then
+            echo "a group-writable probe binary must be rejected" >&2
+            exit 1
+          fi
+          chmod 0755 "${RUNNER_TEMP}/probe-stub"
+          ln -s "${RUNNER_TEMP}/probe-stub" "${RUNNER_TEMP}/probe-stub-link"
+          if HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub-link" python -m probe_helper --check; then
+            echo "a symlinked probe binary must be rejected" >&2
+            exit 1
+          fi
+          ln "${RUNNER_TEMP}/probe-stub" "${RUNNER_TEMP}/probe-stub-hard"
+          if HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub-hard" python -m probe_helper --check; then
+            echo "a hardlinked probe binary must be rejected" >&2
+            exit 1
+          fi
+          # 清掉负例留下的链接/硬链接：下一步（socket 冒烟）复用同一个替身二进制，
+          # 留着硬链接会让 st_nlink=2，helper 反而起不来。
+          rm -f "${RUNNER_TEMP}/probe-stub-hard" "${RUNNER_TEMP}/probe-stub-link"
+          echo "probe_bin lstat guards passed"
           echo "config smoke passed"
 
       - name: Socket smoke (serve + ping, no root required)
@@ -195,6 +224,8 @@ jobs:
           export HELPER_ALLOWED_GID="${gid}"
           export HELPER_CONFIG_GROUP="${gid}"
           export HELPER_PROBE_BIN="${RUNNER_TEMP}/probe-stub"
+          # 同上：runner 不是 root，替身二进制只能靠非 root 运行才生效的开关放行。
+          export HELPER_PROBE_BIN_ALLOW_NONROOT=1
           python -m probe_helper &
           helper_pid=$!
           for _ in $(seq 1 50); do

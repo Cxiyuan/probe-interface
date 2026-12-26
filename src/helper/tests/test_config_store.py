@@ -113,6 +113,13 @@ def list_names(directory: Path) -> list[str]:
     return sorted(entry.name for entry in directory.iterdir())
 
 
+def dir_id(path: Path) -> tuple[int, int]:
+    """目录的 (st_dev, st_ino)：用来断言“到底 fsync 了哪一个目录”。"""
+
+    info = os.stat(path)
+    return (info.st_dev, info.st_ino)
+
+
 # ---- config.validate_content ------------------------------------------------
 
 
@@ -432,8 +439,11 @@ def test_apply_dir_fsync_failure_after_replace_keeps_backup(
 
     备份目录的 fsync 是 replace **之前**的事，必须 fatal（见下一个用例）；
     这里只让配置目录的 fsync 失败，验证“写成功后不谎报 502、也不删回滚点”。
+    预先建好 ``.revisions``：否则新建它的目录项时也要 fsync 一次配置目录，
+    那一次是 replace 之前的致命路径，就测不到“提交点之后只告警”了。
     """
 
+    paths.revisions.mkdir()
     real_fsync = os.fsync
     config_dir_stat = os.stat(paths.config_dir)
     target_dir_id = (config_dir_stat.st_dev, config_dir_stat.st_ino)
@@ -455,6 +465,114 @@ def test_apply_dir_fsync_failure_after_replace_keeps_backup(
     assert backup.read_bytes() == OLD
     assert list_names(paths.revisions) == [sha256_hex(OLD)]
     assert any("cannot fsync" in record.getMessage() for record in caplog.records)
+
+
+def test_apply_fails_before_replace_when_the_backup_dir_cannot_be_opened(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``fatal=True`` 时连目录都打不开也必须 502（QA S2/S3）。
+
+    旧实现把 ``os.open(directory)`` 失败当成“这个文件系统不支持目录 fsync”静默
+    return：那是把“无法确认回滚点落盘”伪装成成功，随后照样 replace。
+    """
+
+    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - 非 POSIX 平台
+        pytest.skip("os.O_DIRECTORY is required to isolate directory opens")
+    real_open = os.open
+
+    def eio_on_directory_open(
+        path: Any, flags: int, *args: Any, **kwargs: Any
+    ) -> int:
+        if flags & os.O_DIRECTORY:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", eio_on_directory_open)
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert excinfo.value.status == 502
+    assert "cannot open" in excinfo.value.message
+    # 一步都没走到 replace：目标仍是旧内容，也没有留下半成品备份
+    assert paths.target.read_bytes() == OLD
+    assert list_names(paths.config_dir) == [".revisions", "probe.json"]
+    assert list_names(paths.revisions) == []
+
+
+def test_apply_dir_fsync_open_failure_after_replace_only_warns(
+    paths: StorePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """replace 之后目录打不开只能告警：内容已落盘，不能谎报 502（QA S1/S2）。"""
+
+    if not hasattr(os, "O_DIRECTORY"):  # pragma: no cover - 非 POSIX 平台
+        pytest.skip("os.O_DIRECTORY is required to isolate directory opens")
+    # 同内容备份预先放好：这样 apply 不会新建任何备份目录，也就不会在 replace 之前
+    # 跑到 fatal 的目录 fsync。
+    backup_dir = paths.revisions / sha256_hex(OLD)
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "probe.json").write_bytes(OLD)
+
+    real_open = os.open
+    config_dir = str(paths.config_dir)
+
+    def eio_on_config_dir_open(
+        path: Any, flags: int, *args: Any, **kwargs: Any
+    ) -> int:
+        if path == config_dir and flags & os.O_DIRECTORY:
+            raise OSError(errno.EIO, "Input/output error")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", eio_on_config_dir_open)
+    with caplog.at_level(logging.WARNING, logger="probe_helper"):
+        result = build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert result["revision"] == sha256_hex(NEW)
+    assert result["previous_revision"] == sha256_hex(OLD)
+    assert result["backup"] == str(backup_dir / "probe.json")
+    assert paths.target.read_bytes() == NEW
+    assert any("cannot open" in record.getMessage() for record in caplog.records)
+
+
+def test_apply_fsyncs_new_revision_directory_entries_before_replace(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新建 ``.revisions``/``<sha256>`` 目录项必须在 replace 之前 fsync（QA P3/S2）。
+
+    目录项没落盘就换正式文件，掉电会同时失去旧内容与回滚点；父目录链中任何一层
+    漏 fsync，这个保证就是空的。
+    """
+
+    fsynced: list[tuple[int, int]] = []
+    target_replace_at: list[int] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def watched_fsync(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            fsynced.append((info.st_dev, info.st_ino))
+        real_fsync(fd)
+
+    def watched_replace(src: str, dst: str) -> None:
+        if dst == str(paths.target):
+            # 记下“正式 replace 发生的瞬间已经 fsync 过的目录”长度
+            target_replace_at.append(len(fsynced))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", watched_fsync)
+    monkeypatch.setattr(os, "replace", watched_replace)
+
+    build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert len(target_replace_at) == 1
+    before = set(fsynced[: target_replace_at[0]])
+    assert dir_id(paths.config_dir) in before, ".revisions 的目录项没在 replace 前落盘"
+    assert dir_id(paths.revisions) in before, "<sha256> 的目录项没在 replace 前落盘"
+    assert dir_id(paths.revisions / sha256_hex(OLD)) in before
+    # 提交点之后仍会对正式目录做一次 best-effort fsync。
+    assert dir_id(paths.config_dir) in set(fsynced[target_replace_at[0] :])
 
 
 def test_apply_fails_before_replace_when_the_backup_dir_fsync_fails(
@@ -863,6 +981,45 @@ def test_rollback_refuses_a_symlinked_backup(paths: StorePaths) -> None:
     assert paths.target.read_bytes() == OLD
 
 
+def test_rollback_refuses_a_symlinked_revision_directory(
+    paths: StorePaths, tmp_path: Path
+) -> None:
+    """回滚按名字直接定位：``.revisions/<sha256>`` 是符号链接时必须 502（QA S3）。
+
+    列表会跳过符号链接条目，但回滚不看列表；少了这一道，攻击者指向自己可写目录的
+    符号链接就能把那里选定的内容当“历史版本”写进正式落点（内容哈希也只会在对方
+    配合下才不匹配）。
+    """
+
+    outside = tmp_path / "outside-revision"
+    outside.mkdir()
+    (outside / "probe.json").write_bytes(OLD)
+    paths.revisions.mkdir(parents=True)
+    (paths.revisions / sha256_hex(OLD)).symlink_to(outside, target_is_directory=True)
+
+    runner = FakeRunner()
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, runner).rollback(sha256_hex(OLD))
+
+    assert excinfo.value.status == 502
+    assert "symlinked revision directory" in excinfo.value.message
+    assert paths.target.read_bytes() == OLD
+    assert runner.calls == []
+
+
+def test_rollback_refuses_a_non_directory_revision_path(paths: StorePaths) -> None:
+    paths.revisions.mkdir(parents=True)
+    name = "f" * 64
+    (paths.revisions / name).write_bytes(b"not a directory")
+
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).rollback(name)
+
+    assert excinfo.value.status == 502
+    assert "non directory" in excinfo.value.message
+    assert paths.target.read_bytes() == OLD
+
+
 def test_apply_refuses_a_fifo_target_without_blocking(paths: StorePaths) -> None:
     """FIFO 必须先 lstat 拒绝（O_NONBLOCK）：直接 open 会把单线程 helper 挂死（QA P3）。"""
 
@@ -915,6 +1072,32 @@ def test_apply_refuses_a_symlinked_revisions_root(
     assert list(outside.iterdir()) == []
 
 
+def test_apply_refuses_a_symlinked_revision_directory_without_deleting_outside_files(
+    paths: StorePaths, tmp_path: Path
+) -> None:
+    """`.revisions/<sha256>` 是符号链接：502，且失败清理不得穿过链接删外部文件。
+
+    这是 QA S3 的回归点：回滚/列表已经拒绝符号链接目录，写入路径也必须拒绝；同时
+    “清理本次半成品”的 unlink 只能作用于真目录，否则一个链接就能让 apply 删掉
+    外部目录里的同名文件。
+    """
+
+    outside = tmp_path / "outside-revision"
+    outside.mkdir()
+    victim = outside / "probe.json"
+    victim.write_bytes(OLD)
+    paths.revisions.mkdir(parents=True)
+    (paths.revisions / sha256_hex(OLD)).symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert excinfo.value.status == 502
+    assert "non directory" in excinfo.value.message
+    assert paths.target.read_bytes() == OLD
+    assert victim.read_bytes() == OLD
+
+
 def test_revision_entries_ignore_symlinked_revision_directories(
     paths: StorePaths, tmp_path: Path
 ) -> None:
@@ -930,6 +1113,97 @@ def test_revision_entries_ignore_symlinked_revision_directories(
 
     assert result["revisions"] == []
     assert result["active"] == sha256_hex(OLD)
+
+
+def test_revision_entries_skip_only_entries_that_disappear(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只有 ENOENT 可以跳过：目录在 listdir 之后被裁掉是正常竞态（QA S3）。"""
+
+    paths.revisions.mkdir()
+    name = "a" * 64
+    directory = paths.revisions / name
+    directory.mkdir()
+    (directory / "probe.json").write_bytes(OLD)
+
+    real_lstat = os.lstat
+
+    def gone(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == str(directory):
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", gone)
+    result = build_store(paths, FakeRunner()).revisions()
+
+    assert result["revisions"] == []
+    assert result["active"] == sha256_hex(OLD)
+
+
+@pytest.mark.parametrize("broken", ["directory", "file"], ids=["dir", "file"])
+def test_revision_entries_permission_errors_are_502(
+    paths: StorePaths, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    """EACCES/EIO 不能当成“条目不存在”：备份目录读不了必须 502（QA S3）。"""
+
+    paths.revisions.mkdir()
+    name = "a" * 64
+    directory = paths.revisions / name
+    directory.mkdir()
+    (directory / "probe.json").write_bytes(OLD)
+    failing = str(directory) if broken == "directory" else str(directory / "probe.json")
+
+    real_lstat = os.lstat
+
+    def eacces(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == failing:
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", eacces)
+    with pytest.raises(UpstreamFailedError) as excinfo:
+        build_store(paths, FakeRunner()).revisions()
+
+    assert excinfo.value.status == 502
+    assert "cannot stat" in excinfo.value.message
+
+
+def test_apply_prune_after_replace_tolerates_unreadable_revision_entries(
+    paths: StorePaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """同一个 EACCES：在 ``config.revisions`` 是 502，在 replace 之后只能告警（QA S3）。
+
+    实现上 ``_revision_entries`` 统一抛 ``UpstreamFailedError``，由
+    ``_prune_revisions_best_effort`` 降级——配置已经落盘，不能因为裁剪读不了备份目录
+    就谎报“没写成功”（QA S1）。
+    """
+
+    revision_dir = paths.revisions / sha256_hex(OLD)
+    real_lstat = os.lstat
+    real_install = ConfigStore._install
+    broken = {"on": False}
+
+    def eacces_after_replace(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if broken["on"] and path == str(revision_dir):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_lstat(path, *args, **kwargs)
+
+    def install_then_break(store: ConfigStore, raw: bytes) -> None:
+        real_install(store, raw)
+        broken["on"] = True
+
+    monkeypatch.setattr(ConfigStore, "_install", install_then_break)
+    monkeypatch.setattr(os, "lstat", eacces_after_replace)
+    with caplog.at_level(logging.WARNING, logger="probe_helper"):
+        result = build_store(paths, FakeRunner()).apply(NEW.decode())
+
+    assert result["revision"] == sha256_hex(NEW)
+    assert paths.target.read_bytes() == NEW
+    assert any(
+        "cannot prune revisions" in record.getMessage() for record in caplog.records
+    )
 
 
 def test_rollback_rejects_a_backup_that_does_not_match_its_revision(

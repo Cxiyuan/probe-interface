@@ -161,8 +161,10 @@
   来自固定 argv `[probe_bin, "--version"]`；probe 不可用不影响动作成功（§14.1）。
   它不写盘、不重启，可用于部署后自检与设置页的“版本”卡片。
 - `upgrade.probe` 本期**只校验不实施**：参数集合封闭、错误码固定，全部校验通过后回
-  `501 unsupported`；`implemented=False` 只是让 `--check` 的 `unsupported_actions`
-  如实列出它，动作自己的分派分支负责“先校验、后 501”（§14.2）。
+  `501 unsupported`；`ActionSpec.implemented` 只用于让 `--check` 的 `unsupported_actions`
+  如实列出它，**不参与分派**：动作自己的分支负责“先校验、后 501”（§14.2），登记了却
+  没有分派分支的动作由 `invoke` 末尾的默认拒绝兜底（501，“registered but has no
+  dispatch branch”），绝不因为 `implemented=False` 就跳过入参校验或兜底调 restart。
 - 每个动作的参数集合是封闭的：`frozenset` 比对缺失/多余键，错误信息只列键名。
 
 ## 5. 路径校验（`config.validate` 的 `path`）
@@ -263,7 +265,11 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
    （目录 `0700`、文件 `0600`、`O_EXCL|O_NOFOLLOW` + `fsync(文件)` + `fsync(目录)`；
    同一 revision 重复出现时只刷新 mtime，不重写内容）。**备份目录的 fsync 是致命的**：
    它发生在正式 replace 之前，目录项没落盘就去换正式文件，掉电会同时失去旧内容与
-   回滚点（QA P3）；`fsync` 失败 → 502，本次新建的备份文件与目录一并清掉，目标不动；
+   回滚点（QA P3）；`fsync` 失败（包括 `os.open(dir)` 打不开——那同样意味着“无法确认
+   目录项落盘”，旧实现静默 return 是个漏洞）→ 502，本次新建的备份文件与目录一并清掉，
+   目标不动。**新建目录项**同样要落盘：`.revisions` 与 `<sha256>` 两层里凡是由这次
+   apply 新建的，都要 `fsync` 目录本身 + 父目录（父目录链也是 replace 前 fatal），
+   否则“目录项在页缓存里、目标已换”就是掉电后同时失去旧内容与回滚点（QA S2/S3）；
 6. 写 `<dir>/.probe.json.tmp-<pid>-<rand>`（`0600`、`O_EXCL|O_NOFOLLOW`、`fsync`），
    **在 tmp 上**先 `fchown(0, HELPER_CONFIG_GROUP)` + `fchmod(0640)`，再 `os.replace`
    原子替换，最后 `fsync(目录)`。权限在替换前就设好，目标从出现的第一刻就是
@@ -303,8 +309,15 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
   一律不算条目（列表/裁剪/回滚都只信真目录），`.revisions/` 被换成符号链接时整个
   动作回 502（`refusing to use a symlinked revisions directory`）。只对末段做
   `O_NOFOLLOW` 不够：中间层被换成攻击者可写的目录时，列表与回滚都会读到别人选定的内容。
+  列表只跳过**真的不在了**的条目（`ENOENT`：listdir 之后被裁剪掉是正常竞态）；
+  `EACCES`/`EIO` 这类真故障必须 502 —— 把“备份目录读不了”静默当成“没有历史”会让
+  BFF 判定不可回滚（QA S3）。`_prune_revisions_best_effort` 在 replace 之后调用同一
+  段逻辑，那里的同类错误按提交点纪律降级为 warning（见 §7.2 第 9 步）。
 - `config.rollback` 的 `revision` 必须是 64 位小写 hex（否则 `invalid_params`）；
   备份不存在也按 `invalid_params`(400) 返回（BFF 重新拉列表再试，语义上不是“服务端坏了”）；
+  **回滚必须自己再判一次 `.revisions/<sha256>` 是真目录**：列表/裁剪会跳过符号链接，
+  但回滚按名字直接读文件，少这一道的话一个指向 BFF 可写目录的符号链接就能把攻击者
+  选定的内容当“历史版本”写进正式落点（QA S3）；
   **读到内容后必须校验 `sha256(content) == revision`**：备份是内容寻址的，字节与目录名
   不符说明它被改写/损坏（`.revisions` 是 `0700 root`，只有 helper 与 root 能写），
   此时回 `502 upstream_failed` 并拒绝回滚——绝不把一个“不是它声称的版本”的配置写进
@@ -334,7 +347,7 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
 
 - 校验 socket 路径（绝对、≤100 字节、父目录存在）、uid/gid 可解析、
   `HELPER_CONFIG_GROUP` 可解析（组名写错必须在这里失败，否则 apply 出来的
-  `0640 root:<group>` probe 读不到）、`probe` 二进制存在且可执行、
+  `0640 root:<group>` probe 读不到）、`probe` 二进制的 **lstat 级安全判据**（见下）、
   `HELPER_ALLOW_RESTART`/`HELPER_ALLOW_CONFIG_APPLY` 合法（重启开启时还要求
   `/usr/bin/systemctl` 可执行）、帧上限/超时范围、日志级别；
 - 通过 → 退出 0 并在 stdout 打印配置摘要 JSON（`status/service/version/socket/
@@ -346,6 +359,31 @@ helper 只把它安全地交给 `probe --check-config`，从而不可能与 prob
   `versions` 与 `upgrade` 两段见 §14.6（`versions.probe_version` 恒为 `null`，
   `upgrade.implemented` 恒为 `false`）；**不创建 socket、不建目录、不调用 probe**；
 - 失败 → stderr 一行 `error: ...`，退出 2（与 BFF 的 `manger --check` 对齐）。
+
+### 8.1 `probe_bin` 的安全判据（QA S3）
+
+helper 以 **root** 执行 `probe_bin`，所以它不能只看 `-x`（只查可执行会放过下面
+这些部署形态）：`settings.check_probe_binary()` 用 **`lstat`**（不跟随符号链接）逐项判：
+
+| 判据 | 拒绝的部署形态 |
+| --- | --- |
+| `S_ISREG` | 符号链接 / 悬空链接（实际执行另一个文件）、FIFO、目录、设备 |
+| `st_nlink == 1` | 硬链接（第二个名字可能在 BFF/本地用户可写的目录，校验的字节与执行的字节会分叉） |
+| `st_uid == 0` | 非 root 属主（别人能替换/改写这份二进制） |
+| `(st_mode & 0o022) == 0` | 组/其他可写（同组用户或任何本地用户能改掉 root 将要执行的二进制） |
+| `st_mode & 0o111` 且有 `X_OK` | 没有执行位（旧行为保留） |
+
+判据分两层：`check_probe_binary_stat()` 只读 `lstat` 结果（纯函数，测试可构造 `st_uid`
+而不需要 root/chown），`check_probe_binary()` 负责 `lstat` + `os.access(X_OK)`。
+
+`HELPER_PROBE_BIN_ALLOW_NONROOT=1` 是**测试/开发专用**放宽：只在 `geteuid() != 0` 时
+把当前 euid 追加进合法属主集合（CI 用 runner 自己 uid 建的替身二进制）。helper 以
+root 运行时它是**空操作**：生产无法用 env 让 root 去执行别人拥有的二进制。真机验收
+（`verify-helper.sh` section `0b`）仍然只接受 root 属主，并把部署里出现这个开关
+（env 文件或 systemd `Environment`）判成 FAIL。
+
+`--check` 与真实启动走同一套判据（§8 开头），并且 **`--skip-helper-check` 时脚本仍
+自己判一次**：验收不依赖 helper 二进制存不存在。
 
 ## 9. 部署
 
@@ -406,8 +444,9 @@ socket 在 `/run/probe-helper.sock`，不依赖这个目录的权限。收紧到
 | `HELPER_ALLOWED_UID` | `probe-ui` | 用户名或数字 uid |
 | `HELPER_ALLOWED_GID` | `probe-ui` | 组名或数字 gid |
 | `HELPER_ALLOW_ROOT` | `1` | root 自身是否放行 |
-| `HELPER_PROBE_BIN` | `/usr/local/bin/probe` | probe 二进制绝对路径；装在别处必须覆盖 |
+| `HELPER_PROBE_BIN` | `/usr/local/bin/probe` | probe 二进制绝对路径；装在别处必须覆盖；必须 **root 所有 + 单链接 + 组/其他不可写**（§8.1） |
 | `HELPER_CONFIG_GROUP` | `probe` | 配置文件的属组（`0640 root:<group>`）；组名必须存在 |
+| `HELPER_PROBE_BIN_ALLOW_NONROOT` | `0` | **仅 CI/开发机**：非 root 运行时额外接受“当前 euid 拥有的”probe 二进制；root 运行时无效，生产部署不得设置（§8.1，验收脚本判 FAIL） |
 | `HELPER_ALLOW_CONFIG_APPLY` | `1` | 是否开放 `config.apply`/`config.rollback`（同一个开关） |
 | `HELPER_ALLOW_UPGRADE` | `0` | 是否开放 `upgrade.probe` 的入参/路径校验（本期通过校验也仍回 501，§14） |
 | `HELPER_ALLOW_RESTART` | `0` | 是否开放 `system.restart_probe`（也是 apply 的 `restart=true` 前提） |
@@ -418,7 +457,8 @@ socket 在 `/run/probe-helper.sock`，不依赖这个目录的权限。收紧到
 
 `HELPER_SOCKET_PATH`、`HELPER_ALLOWED_*`、`HELPER_CONFIG_GROUP`、
 `HELPER_ALLOW_RESTART`、`HELPER_ALLOW_CONFIG_APPLY`、`HELPER_ALLOW_UPGRADE` 的取值限制写在
-`settings.py::Settings.validate()`；`--check` 与启动共用同一套校验。
+`settings.py::Settings.validate()`；`HELPER_PROBE_BIN_ALLOW_NONROOT` 只用于 CI/开发机
+（§8.1：root 运行时是空操作）；`--check` 与启动共用同一套校验。
 `/xbits/etc`、`.revisions`、草稿目录、锁路径以及升级目录
 `/var/lib/probe-helper/{updates,releases}` 都是**协议常量**，不提供环境变量覆盖；
 测试通过 `Actions`/`ConfigStore` 的构造参数注入临时路径，生产环境无法用 env 放宽。
@@ -449,6 +489,7 @@ systemd 加固与理由（`verify-helper.sh` 按 `systemctl show` 的**合并后
 | 本机其它用户 | socket `0660 root:probe-ui` + `SO_PEERCRED` 双闸门；未授权直接 403 |
 | 同组恶意进程伪装 BFF | 能调用白名单动作（设计上无法区分同 uid 的两个进程）；因此 apply/rollback 做备份 + revision（可审计、可回滚），BFF 侧再加 CSRF/会话校验 |
 | 路径穿越 / 符号链接 | `config.validate`：realpath + 前缀比较 + `.json` 双重校验，`..` 直接拒绝；写路径：落点是常量 + `O_NOFOLLOW`（目标/备份/锁都是），符号链接直接 502；`upgrade.probe`：artifact 必须在 `/var/lib/probe-helper/updates` 内，末段符号链接与硬链接（`st_nlink != 1`）一律拒绝（§14.2/§14.5） |
+| probe 二进制被别名/改写 | helper 以 root 执行 `probe_bin`：启动与 `--check` 都用 `lstat` 要求**单链接普通文件 + 属主 root + 组/其他不可写**，符号链接/FIFO/目录/硬链接直接拒绝（§8.1）；`verify-helper.sh` section `0b` 独立再判一次（`--skip-helper-check` 也判）；实现期的替换仍按 §14.4 的 `O_NOFOLLOW`/`openat2` 闭环 |
 | 参数注入 | 动作参数封闭集合，argv 常量，草稿路径由 helper 自己生成（`--check-config <tmp>`，前缀 `-` 不可能出现在首字符），无 shell |
 | 大帧/慢连接 DoS | 64 KiB 帧上限（可配到 1 MiB）、正文上限由帧上限推导、5s 读超时、单线程串行、apply 锁 15s 有界等待 |
 | apply 并发 | `flock(LOCK_EX)` 串行化（revisions 也拿同一把锁）；等不到 → 409 `apply_busy`，不做队列/重试 |
@@ -492,6 +533,11 @@ T-41 新增 `upgrade.py`：artifact 的路径/校验和/大小校验与“本期
 `actions.py` 只负责“纯内存形态 → 开关 → 文件系统”的顺序（§14.2）；
 `upgrade.allowlist_path()` 只固定信任根的位置（本期不读）。
 
+W33（QA S3）在 `settings.py` 内加了 `probe_bin` 的 lstat 判据
+（`check_probe_binary_stat` / `check_probe_binary` / `probe_bin_allowed_owner_uids`，
+§8.1）：判定本身是纯函数，`lstat` 与 `X_OK` 留在外层，测试可以在非 root 环境下构造
+`st_uid`/`st_nlink` 覆盖全部分支。
+
 ## 12. 测试与 CI
 
 `tests/`（不需要 root、不需要 probe、不建系统 socket）：
@@ -501,11 +547,12 @@ T-41 新增 `upgrade.py`：artifact 的路径/校验和/大小校验与“本期
 | `test_protocol.py` | 编解码、未知字段、坏 JSON、超长帧、`\n` 缺失、错误封套不变量、响应超限降级；`read_frame` 的**整帧总预算**（慢速分片：每次 recv 都在单次超时内但整帧读不完 → `TimeoutError`）、剩余预算交给 socket（`prepare`）的单调递减、无 deadline 时不碰 socket 超时 |
 | `test_peer.py` | uid/gid/root 允许与拒绝、`struct ucred` 布局、名字解析失败 |
 | `test_paths.py` | 合法路径、`..`、符号链接越界、非 `.json`、目录外、目录本身、缺失文件 |
-| `test_actions.py` | 白名单现在 9 个名字（`version`/`upgrade.probe` 的登记与升级参数在 `test_version_upgrade.py`）、拒绝未知动作、参数缺失/多余/可选键、未实现/未分派动作显式 501（绝不兜底 restart）、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、content 上限随帧上限推导、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断与密钥掩码（`token|secret|password|passwd|api_key|authorization|bearer|cookie|credential|session`，QA P3）、**先脱敏后截断**的顺序（被截断切断的 token 行不得漏掩码）、干净输出不被误掩 |
-| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、**备份目录 fsync 在正式 replace 之前失败 → 502 且目标不动**（QA P3，半成品备份一并清掉）、正式 replace 后目录 fsync EIO 只告警并保留旧备份、replace 后 prune 失败只告警（`current=None` 首写与有 current 两种场景，`UpstreamFailedError`/`OSError` 都覆盖，QA S1）、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目、revisions 根/`<sha256>` 子目录的符号链接拒绝（`lstat` 真目录，QA P3）、FIFO 目标/备份不阻塞即 502（`O_NONBLOCK`+`lstat`）、rollback（新 revision + 格式/未知/符号链接 + **`sha256(content) != revision` → 502**）、422 stderr 密钥掩码 |
+| `test_actions.py` | 白名单现在 9 个名字（`version`/`upgrade.probe` 的登记与升级参数在 `test_version_upgrade.py`）、拒绝未知动作、参数缺失/多余/可选键、登记未分派的行为**默认拒绝**（`implemented` 真假都落到同一条“no dispatch branch” 501，绝不兜底 restart，QA S3）、写开关（`HELPER_ALLOW_CONFIG_APPLY`）、content 上限随帧上限推导、`restart` 开关与失败语义、mock subprocess 断言 argv 与 env、退出码映射、超时映射、stderr 截断与密钥掩码（`token|secret|password|passwd|api_key|authorization|bearer|cookie|credential|session`，QA P3）、**先脱敏后截断**的顺序（被截断切断的 token 行不得漏掩码）、干净输出不被误掩 |
+| `test_config_store.py` | validate_content 成功/exit2/异常退出/超时/临时文件清理、content 边界（帧推导上限、UTF-8 字节计数）、apply（校验→备份→原子替换→`0640`/`0600`/`0700`、revision 语义）、expected_revision 冲突（含 `""` 首次/再次写）、非法内容不动目标、replace 失败清理、**备份目录 fsync 在正式 replace 之前失败 → 502 且目标不动**（含 `os.open` 失败：QA P3/S2）、**新建 `.revisions`/`<sha256>` 目录项在 replace 前 fsync 目录本身+父目录链**、正式 replace 后目录 fsync EIO/`os.open` 失败只告警并保留旧备份、replace 后 prune 失败只告警（`current=None` 首写与有 current 两种场景，`UpstreamFailedError`/`OSError`/条目 `EACCES` 都覆盖，QA S1/S3）、配置目录缺失不自动创建、符号链接/目录/超大目标拒绝、chown 分支、保留 20 个且跳过 active、锁冲突 `apply_busy`（含 revisions）与锁释放、revisions 列表/排序/忽略非 revision 条目/**只跳过 ENOENT、EACCES 一律 502**、revisions 根/`<sha256>` 子目录的符号链接拒绝（`lstat` 真目录，QA P3/S3）、FIFO 目标/备份不阻塞即 502（`O_NONBLOCK`+`lstat`）、rollback（新 revision + 格式/未知/符号链接文件/**符号链接 `<sha256>` 目录**/非目录条目 + **`sha256(content) != revision` → 502**）、422 stderr 密钥掩码 |
 | `test_server.py` | 真实临时 UNIX socket 端到端：ping、config.validate、config.validate_content、config.apply + `revision_conflict`、config.revisions、version（含 `socket` 回显）、upgrade.probe（默认 501 / 非法 sha256 400）、未知动作、坏帧、超大帧、peer 拒绝（注入 fake `SO_PEERCRED`）、socket 权限 0660、读超时 408、**慢速分片在整帧预算内被 408 切断**（每 < timeout 发 1 字节）、SIGTERM 式 shutdown |
 | `test_check.py` | `--check` 合法 → 0 + JSON 摘要（含 `config`/`apply_enabled`/帧推导的 `max_content_bytes`/`version`/`upgrade`/`upgrade_enabled`）；非法 probe/uid/gid/组名/socket/开关 → 2；不创建 socket、runtime 目录与升级目录 |
-| `test_deploy.py` | 部署产物静态守卫（QA S1/S2/S3）：drop-in 只含 `[Service]` + `ReadWritePaths=<probe_bin 目录> /var/lib/probe-helper/releases`（**双路径**；负例：主单元不得出现任一，也不得出现整目录 `/var/lib/probe-helper`），主单元 `ReadWritePaths` 恒为 `/xbits/etc /run` 且注释指向 drop-in；`verify-helper.sh` 用文件事实判开关（`HELPER_ALLOW_UPGRADE=1` 时 helper 缺失也硬检查）、`ReadWritePaths` 归一化变体（`-` 前缀/尾随斜杠）、parent/`releases`/`updates` 0700 root 与 `allowlist.json` 0600 root 检查、`--self-test` 存在；加固项按 `systemctl show` **合并后生效值**逐项判缺失/放宽（含 `NoNewPrivileges`/`PrivateTmp`/`ProtectHome`/`ProtectSystem`/`UMask` 等，并扫 drop-in 复位行）、备份目录私有化（`create_backup_dir`/`private_dir_ok`/`path_under_roots`，负例：符号链接）、restart **绝不代跑 `systemctl restart`**（`restart_verdict`）、默认要求 helper 可执行（`--skip-helper-check` 才 SKIP）、health 地址推导失败不回退 8787（`api_url_valid`）；`ACCEPTANCE.md`/`DESIGN.md` 写着 drop-in/EROFS/`systemd-analyze security`/`allowlist.json` 0600 root:root/`releases` 0700 与“BFF 不写” |
+| `test_probe_bin.py` | `probe_bin` 的 lstat 判据（QA S3，§8.1）：单链接普通文件 + root 属主 + 组/其他不可写才通过；**符号链接（含悬空）、硬链接（`st_nlink=2`）、FIFO、目录、非 root 属主、组/其他可写、无执行位、缺失**逐项拒绝；`Settings.validate()` 与 `--check`（退出 2 + 文案）走同一套判据；`HELPER_PROBE_BIN_ALLOW_NONROOT` 的 env 解析与“**root 运行时是空操作**”的性质。非 root CI 下不 chown：属主分支用构造的 `stat`（只替换 `st_uid`），类型/链接数/权限位用真实文件（`symlink`/`os.link`/`os.mkfifo`/`chmod`） |
+| `test_deploy.py` | 部署产物静态守卫（QA S1/S2/S3）：drop-in 只含 `[Service]` + `ReadWritePaths=<probe_bin 目录> /var/lib/probe-helper/releases`（**双路径**；负例：主单元不得出现任一，也不得出现整目录 `/var/lib/probe-helper`），主单元 `ReadWritePaths` 恒为 `/xbits/etc /run` 且注释指向 drop-in；`verify-helper.sh` 用文件事实判开关（`HELPER_ALLOW_UPGRADE=1` 时 helper 缺失也硬检查）、`ReadWritePaths` 归一化变体（`-` 前缀/尾随斜杠）、parent/`releases`/`updates` 0700 root 与 `allowlist.json` 0600 root 检查、`--self-test` 存在；加固项按 `systemctl show` **合并后生效值**逐项判缺失/放宽（含 `NoNewPrivileges`/`PrivateTmp`/`ProtectHome`/`ProtectSystem`/`UMask` 等，并扫 drop-in 复位行）、备份目录私有化（`create_backup_dir`/`private_dir_ok`/`path_under_roots`，负例：符号链接）、restart **绝不代跑 `systemctl restart`**（`restart_verdict`）、默认要求 helper 可执行（`--skip-helper-check` 才 SKIP）且**不再从 `PATH` 回退找 helper**、`config.target` 空值/与 `--config` 不一致 FAIL（`config_target_verdict` + `same_path`/`canonical_path`）、`ExecStart` 必须与 `--helper-bin` 同一文件（`exec_start_path`/`helper_path_verdict`）、health 地址推导失败不回退 8787（`api_url_valid`）；`ACCEPTANCE.md`/`DESIGN.md` 写着 drop-in/EROFS/`systemd-analyze security`/`allowlist.json` 0600 root:root/`releases` 0700 与“BFF 不写” |
 | `test_version_upgrade.py` | `version` 动作的固定 argv/env（含 `min(subprocess_timeout, 3s)` 的短超时）、首行截断、stdout 密钥掩码、`probe --version` 失败/超时/缺失/空输出（动作仍成功 + `probe_error`）、升级开关回显；`allowlist_path()` 指向 `<updates>/allowlist.json` 且本期一次 `open` 都没有；`upgrade.probe` 的登记/闭集参数、sha256 格式（大小写/长度/非字符串）、artifact 路径（相对/`..`/越界/符号链接越界/末段符号链接/硬链接（`st_nlink != 1`）/目录/缺失/目录本身）、大小（空/上限/超限/可注入上限）、`restart` 布尔、开关先于文件系统（monkeypatch `os.stat`/`realpath`/`open` 断言 0 次调用）、**合法临时 artifact（真实 tempfile 目录、单链接、限内大小）也只到 501**（不写盘），校验通过后 501（message 明确“shape/size validated；content sha256/signature not verified”）且无子进程无写盘 |
 
 `.github/workflows/helper.yml`：path filter `src/helper/**`，ubuntu-24.04、Python 3.12，
@@ -514,7 +561,8 @@ T-41 新增 `upgrade.py`：artifact 的路径/校验和/大小校验与“本期
 `/usr/local/bin`、drop-in 必须同时有 `/usr/local/bin` 与 `releases` 那一行）→
 脚本语法与纯函数自检（`bash -n` + `bash deploy/verify-helper.sh --self-test`，runner 自带
 `shellcheck` 时 `--severity=warning -x`）→ `ruff check .` → `mypy` → `compileall`
-→ `--check` 冒烟
+→ `--check` 冒烟（含 `probe_bin` 的四条负例：非 root 属主 / 组可写 / symlink /
+hardlink，替身二进制靠 `HELPER_PROBE_BIN_ALLOW_NONROOT=1` 放行——见 §8.1）
 → 真实 socket ping 冒烟 → `pytest --cov=probe_helper`（覆盖率门槛 85%）。CI 不执行
 需要 root 的集成测试（真实 chown 到 `probe-ui`、真实 `systemctl restart` 由 T-38
 在验收机执行 `deploy/verify-helper.sh`）。
@@ -548,7 +596,18 @@ QA 第二轮（本 PR，W21）：升级写路径的前置条件补齐——`depl
 “shape/size validated; content sha256/signature not verified”。测试补
 “开关关闭时 `os.stat`/`realpath`/`open` 零调用”、allowlist 路径、短超时与 501 文案断言。
 
-QA 第三轮（本 PR，W23）：`drop-in` 补上第二个写路径
+QA 第四轮（本 PR，W33）：`probe_bin` 的 `--check` 校验从 `isfile + X_OK` 改成
+`lstat` 判据（普通文件 + `st_nlink == 1` + `st_uid == 0` + 组/其他不可写，§8.1），
+`verify-helper.sh` 新增 section `0b` 用 `stat -c '%f/%u/%h'` 独立再判一次（`--skip-helper-check`
+时也判），并把部署里出现 `HELPER_PROBE_BIN_ALLOW_NONROOT=1`（env 文件或 systemd
+`Environment`）判成 FAIL；CI 的 `--check` 冒烟补四条负例（非 root 属主 / 组可写 /
+symlink / hardlink），socket 冒烟用 `HELPER_PROBE_BIN_ALLOW_NONROOT=1` 放行 runner
+自己建的替身二进制；新增 `tests/test_probe_bin.py`（23 个测试函数 / 26 个用例：非 root
+下用构造的 `stat` 字段覆盖属主分支，类型/链接数/权限位用真实文件，不 chown、也不
+放宽生产判据），`tests/test_check.py` 追加 1 个参数化负例（非法的
+`HELPER_PROBE_BIN_ALLOW_NONROOT` 值 → 退出 2）。
+
+QA 第三轮（W23）：`drop-in` 补上第二个写路径
 `/var/lib/probe-helper/releases`（§14.4 第 2 步备份旧二进制会 `EROFS`），并把
 “不要放开整个 `/var/lib/probe-helper`（`allowlist.json` 信任根）”写成验收硬条件；
 `verify-helper.sh` 的升级检查改成**文件事实驱动**（env 文件 / `systemctl show
@@ -842,8 +901,11 @@ RPC 入参的 `sha256` 只是“请求方声明”，实现期必须命中 allow
      “平滑窗口”，无需为此放宽）。
 - `deploy/verify-helper.sh` 的对应检查（section `0` / `a` / `a1` / `a2` / `j`）：
   - `0`：helper `--check` 默认**必须可执行**（`--helper-bin` 或默认路径不可执行 → FAIL）；
-    只有显式 `--skip-helper-check` 才降级为 SKIP 并打印原因（“只验 socket”的排障模式，
-    不能当交付验收：HA-01/HA-05/HA-27 未覆盖）；
+    **不再从 `PATH` 里找 `probe-helper`**（`command -v probe-helper` 已删除：那可能和
+    systemd 启的那个不是同一个文件）；只有显式 `--skip-helper-check` 才降级为 SKIP 并打印
+    原因（“只验 socket”的排障模式，不能当交付验收：HA-01/HA-05/HA-27 未覆盖）。
+    `--check` 的 `config.target` 为空 → FAIL；非空时必须与 `--config` **canonicalize 后**
+    是同一个文件，不一致也 FAIL（旧实现非 `--apply-test` 模式只 WARN，等于验证了另一份配置）；
   - `a`：加固项读 `systemctl show` 的**合并后生效值**（主单元 + 全部 drop-in）：
     `User`/`Group`/`UMask`/`NoNewPrivileges`/`PrivateTmp`/`PrivateDevices`/`ProtectSystem`/
     `ProtectHome`/`ProtectKernel*`/`ProtectControlGroups`/`ProtectClock`/`ProtectHostname`/
@@ -852,6 +914,8 @@ RPC 入参的 `sha256` 只是“请求方声明”，实现期必须命中 allow
     `SystemCallErrorNumber`/`ReadWritePaths`/`ReadOnlyPaths`；**缺失/为空 → FAIL**
     （未设置不等于默认安全）、**比要求宽 → FAIL**（布尔取反、枚举被换成 `full`、
     capability/地址族多授权），并单独扫 `<unit>.d/*.conf` 的复位行（`Key=` 空值/取反）；
+    `ExecStart` 必须与 `--helper-bin` 指向**同一个可执行文件**（`realpath -e` 后比较；
+    解析不出 `path=` 也 FAIL）——section 0 自检的必须就是 systemd 启的那个二进制；
     `ReadWritePaths`（生效值）按**归一化 token 集合**比较——认 systemd 的
     `-` 前缀（路径不存在时不失败）、尾随 `/`、重复 `//`；缺路径或多路径都是 FAIL
     （精确 token 比较会被这些等价写法绕过）；主单元文件仍逐行比对静态清单

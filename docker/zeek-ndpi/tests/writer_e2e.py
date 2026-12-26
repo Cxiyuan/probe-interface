@@ -15,6 +15,14 @@ Scenarios:
      valid envelopes to the mock Kafka sink; no ASCII conn/http/dns/ssl/files
      logs exist; observed_at is computed from the original Zeek `ts` (epoch
      seconds); the five ndpi_* fields survive writer -> connector -> sink.
+     community_id is Zeek Community ID v1 (seed 0, base64 default) on every
+     conn envelope; ssl/http/dns envelopes of the same uid carry the exact
+     same value and use it as the partition key. files.log has no flow of its
+     own: its envelopes must stay community_id=null with the fallback key (no
+     fabricated value). The timer stream without a Community ID is checked the
+     same way. QUIC: the quic.log header must expose the wired community_id
+     column; a row, if the synthetic Initial produces one, must match its conn
+     envelope. A real QUIC handshake capture is deferred to P1-2.
   4. Suricata alert path: a real EVE alert reaches the second topic, so both
      Kafka topics have valid envelopes.
   5. Connector restart: a long-lived Zeek timer keeps producing records while
@@ -36,7 +44,10 @@ The script never builds or runs anything locally; it is the CI orchestrator.
 """
 
 import argparse
+import base64
 import calendar
+import hashlib
+import ipaddress
 import itertools
 import json
 import os
@@ -44,6 +55,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -91,6 +103,18 @@ NDPI_EXPECTED = {
 }
 TIMER_NOTICE = "writer e2e notice must stay on the ASCII notice.log"
 RFC3339_MS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{3})Z$")
+# Zeek Community ID v1 with the default base64 pass over the SHA1 digest.
+COMMUNITY_ID_RE = re.compile(r"^1:[A-Za-z0-9+/]{27}=$")
+PROTO_NUMBERS = {"tcp": 6, "udp": 17}
+# Fixed distribution of the deterministic M1 pcap (see check_pcap_records).
+STREAM_ENVELOPES = {
+    "zeek.conn": 17,
+    "zeek.ssl": 7,
+    "zeek.http": 3,
+    "zeek.dns": 2,
+    "zeek.files": 2,
+}
+FLOW_STREAMS = ("zeek.ssl", "zeek.http", "zeek.dns")
 
 
 class E2EFailure(Exception):
@@ -500,6 +524,74 @@ def views(envelope):
     return out
 
 
+def record_view(envelope):
+    """The raw/unmapped view that carries the Zeek record's own ts."""
+    for _, view in views(envelope):
+        if isinstance(view, dict) and "ts" in view:
+            return view
+    return None
+
+
+def flow_tuple(view):
+    """id.orig_h/orig_p/resp_h/resp_p, tolerating dotted or nested shapes."""
+    orig_h = view.get("id.orig_h")
+    orig_p = view.get("id.orig_p")
+    resp_h = view.get("id.resp_h")
+    resp_p = view.get("id.resp_p")
+    ident = view.get("id")
+    if isinstance(ident, dict):
+        if orig_h is None:
+            orig_h = ident.get("orig_h")
+        if orig_p is None:
+            orig_p = ident.get("orig_p")
+        if resp_h is None:
+            resp_h = ident.get("resp_h")
+        if resp_p is None:
+            resp_p = ident.get("resp_p")
+    return orig_h, orig_p, resp_h, resp_p
+
+
+def community_id_v1(orig_h, orig_p, resp_h, resp_p, proto_num, seed=0):
+    """Independent Zeek Community ID v1 (src/communityid.bif in Zeek 9.0.2).
+
+    The endpoint with the lower address (then lower port) is hashed first, so
+    a Zeek direction flip does not change the value.
+    """
+    orig = ipaddress.ip_address(orig_h)
+    resp = ipaddress.ip_address(resp_h)
+    check(orig.version == resp.version,
+          f"mixed address families in community id input: {orig_h}/{resp_h}")
+    orig_p = int(orig_p)
+    resp_p = int(resp_p)
+    src, dst = orig.packed, resp.packed
+    if (int(orig), orig_p) > (int(resp), resp_p):
+        src, dst = dst, src
+        orig_p, resp_p = resp_p, orig_p
+    buf = (
+        struct.pack("!H", seed)
+        + src
+        + dst
+        + bytes((proto_num, 0))
+        + struct.pack("!HH", orig_p, resp_p)
+    )
+    digest = hashlib.sha1(buf).digest()
+    return "1:" + base64.b64encode(digest).decode("ascii")
+
+
+def read_ascii_log(path):
+    """(fields, rows) of a Zeek ASCII log; ([], []) when the file is absent."""
+    fields = []
+    rows = []
+    for line in read_text(path).splitlines():
+        if line.startswith("#fields"):
+            fields = line.split("\t")[1:]
+        elif line.startswith("#") or not line:
+            continue
+        elif fields:
+            rows.append(dict(zip(fields, line.split("\t"))))
+    return fields, rows
+
+
 def parse_observed_ms(text):
     match = RFC3339_MS.match(text or "")
     check(match is not None, f"invalid observed_at: {text!r}")
@@ -588,6 +680,110 @@ def wait_zeek_records(connector, predicate, timeout, what):
     return wait_for(probe, timeout, what)
 
 
+def check_community_ids(records):
+    """Zeek Community ID v1 on conn/ssl/http/dns, never fabricated elsewhere.
+
+    The value must be genuine Community ID v1 (independently recomputed here
+    from the conn record's 5-tuple), identical across the streams of one uid,
+    and used as the Kafka partition key. files.log has no single flow and the
+    timer stream never had an id: those must stay community_id=null with the
+    connector's fallback key.
+
+    Returns uid -> community_id for the conn envelopes.
+    """
+    counts = {}
+    conn_ids = {}
+    for wrapper in records:
+        envelope = wrapper["value"]
+        event_type = envelope.get("event_type")
+        counts[event_type] = counts.get(event_type, 0) + 1
+        view = record_view(envelope)
+        check(view is not None, f"{event_type}: no raw/unmapped view with ts")
+
+        if event_type == "zeek.files":
+            check(envelope.get("community_id") is None,
+                  "files envelope must not carry a fabricated community_id")
+            check(wrapper.get("key") == PROBE_ID + ":" + envelope["event_id"],
+                  "files envelope without community_id must use the "
+                  f"fallback key, got {wrapper.get('key')!r}")
+            continue
+
+        if event_type == "zeek.conn":
+            uid = view.get("uid")
+            check(isinstance(uid, str) and uid, "conn envelope has no uid")
+            community_id = envelope.get("community_id")
+            check(isinstance(community_id, str) and community_id,
+                  f"conn {uid} envelope has no community_id")
+            check(COMMUNITY_ID_RE.match(community_id) is not None,
+                  f"conn {uid} community_id {community_id!r} is not a "
+                  "base64 Zeek Community ID v1 string")
+            proto = PROTO_NUMBERS.get(view.get("proto"))
+            check(proto is not None,
+                  f"conn {uid} has unexpected proto {view.get('proto')!r}")
+            orig_h, orig_p, resp_h, resp_p = flow_tuple(view)
+            check(None not in (orig_h, orig_p, resp_h, resp_p),
+                  f"conn {uid} has no complete 5-tuple: {view!r}")
+            expected = community_id_v1(orig_h, orig_p, resp_h, resp_p, proto)
+            check(community_id == expected,
+                  f"conn {uid} community_id {community_id!r} is not "
+                  f"Community ID v1 of its flow ({expected!r})")
+            check(wrapper.get("key") == community_id,
+                  f"conn {uid} partition key {wrapper.get('key')!r} is not "
+                  "the community_id")
+            conn_ids[uid] = community_id
+            continue
+
+        if event_type in FLOW_STREAMS:
+            uid = view.get("uid")
+            check(isinstance(uid, str) and uid in conn_ids,
+                  f"{event_type} record uid {uid!r} has no conn envelope")
+            community_id = envelope.get("community_id")
+            check(community_id == conn_ids[uid],
+                  f"{event_type} uid {uid} community_id {community_id!r} != "
+                  f"conn community_id {conn_ids[uid]!r}")
+            check(wrapper.get("key") == community_id,
+                  f"{event_type} uid {uid} partition key "
+                  f"{wrapper.get('key')!r} is not the community_id")
+
+    check(counts == STREAM_ENVELOPES,
+          f"unexpected M1 pcap stream distribution: {counts!r}, "
+          f"expected {STREAM_ENVELOPES!r}")
+    log("community_id: Zeek Community ID v1 on conn envelopes, copied to ssl/"
+        "http/dns per uid, equals Community ID v1 of the 5-tuple, and is the "
+        "partition key; files stays unfabricated")
+    return conn_ids
+
+
+def check_quic_log(run_dir, conn_ids):
+    """QUIC::Info wiring as seen by the running Zeek.
+
+    The synthetic QUIC Initial in m1.pcap may not produce a quic.log record at
+    all. The header of quic.log (the stream is not routed, so its ASCII writer
+    stays) is the runtime proof that QUIC::Info carries the column; when the
+    analyzer does log the flow, the copied value must match its conn envelope.
+    A real QUIC handshake capture stays P1-2 work and is never fabricated here.
+    """
+    path = os.path.join(run_dir, "quic.log")
+    fields, rows = read_ascii_log(path)
+    check(fields, f"quic.log missing or headerless: {path}")
+    check("community_id" in fields,
+          "quic.log #fields lacks community_id (QUIC::Info not wired): "
+          f"{fields!r}")
+    for row in rows:
+        uid = row.get("uid")
+        check(uid in conn_ids, f"quic.log uid {uid!r} has no conn envelope")
+        check(row.get("community_id") == conn_ids[uid],
+              f"quic.log uid {uid} community_id "
+              f"{row.get('community_id')!r} != conn {conn_ids[uid]!r}")
+    if rows:
+        log(f"quic.log: {len(rows)} record(s), community_id matches conn "
+            f"({sorted(str(row.get('uid')) for row in rows)})")
+    else:
+        log("quic.log: header only (the synthetic QUIC Initial produced no "
+            "QUIC record); QUIC::Info column wiring asserted, real QUIC e2e "
+            "deferred to P1-2")
+
+
 def check_pcap_records(records):
     checked = 0
     event_types = set()
@@ -609,6 +805,8 @@ def check_pcap_records(records):
           f"expected 31 envelopes from the fixed M1 pcap, got {checked}")
     log(f"pcap envelopes validated: {checked} records, "
         f"event types {sorted(event_types)}")
+
+    conn_ids = check_community_ids(records)
 
     # nDPI -> Zeek -> writer -> connector -> mock Kafka: the five raw columns
     # must survive verbatim. Connector main (56b0493) still uses the raw
@@ -650,6 +848,7 @@ def check_pcap_records(records):
             queries.append(view.get("query"))
     check("example.com" in queries,
           f"DNS query field was not preserved: {queries!r}")
+    return conn_ids
 
 
 def send_suricata_alert(connector, timestamp):
@@ -736,10 +935,37 @@ def check_gap(seqs, context):
           f"got {unique[-20:]!r}")
 
 
+def check_unfabricated_timer_records(connector):
+    """The timer stream has no connection, so it never had a Community ID.
+
+    The writer and connector must not invent one, and the partition key must
+    fall back to probe_id:event_id.
+    """
+    checked = 0
+    for wrapper in read_json_lines(connector.sink(ZEEK_TOPIC)):
+        envelope = wrapper.get("value")
+        if not isinstance(envelope, dict) or envelope.get("event_type") != "zeek.dns":
+            continue
+        for _, view in views(envelope):
+            if view.get("note") != "tick":
+                continue
+            checked += 1
+            check(envelope.get("community_id") is None,
+                  "timer record without a connection got a fabricated "
+                  "community_id")
+            check(wrapper.get("key") == PROBE_ID + ":" + envelope.get("event_id"),
+                  "timer record without community_id must use the "
+                  f"fallback key, got {wrapper.get('key')!r}")
+    check(checked > 0, "no timer records to check")
+    log("timer records without community_id stay unfabricated "
+        f"({checked} checked, fallback key)")
+
+
 def run_timer_scenarios(docker, connector, root, uid, gid):
     docker.start_timer(uid, gid)
 
     wait_timer_seq(connector, 5)
+    check_unfabricated_timer_records(connector)
     before_restart = timer_seqs(connector)
     log(f"timer stream up: {len(before_restart)} tick records, "
         f"seq max={max(before_restart)}")
@@ -893,6 +1119,13 @@ def main():
                 log("pcap zeek: " + line)
         check("PROBE::UDSWriter plugin loaded" in zeek_log,
               f"writer plugin did not load:\n{zeek_log}")
+        script_errors = [
+            line for line in zeek_log.splitlines()
+            if "probe-community-id" in line and "error" in line.lower()
+        ]
+        check(not script_errors,
+              "probe-community-id.zeek reported errors:\n"
+              + "\n".join(script_errors))
         for stream in ROUTED_STREAMS:
             check(f"PROBE_UDS writer attached: stream={stream} " in zeek_log,
                   f"writer did not attach to {stream}:\n{zeek_log}")
@@ -921,7 +1154,10 @@ def main():
 
         records = wait_zeek_records(connector, has_baseline, 20.0,
                                     "conn/http/dns envelopes on mock Kafka")
-        check_pcap_records(read_json_lines(connector.sink(ZEEK_TOPIC)))
+        conn_ids = check_pcap_records(
+            read_json_lines(connector.sink(ZEEK_TOPIC)))
+        # 3b. QUIC::Info wiring (and a row only if the synthetic Initial logs)
+        check_quic_log(os.path.join(root, "run"), conn_ids)
 
         # 4. both topics: real EVE alert through the connector
         send_suricata_alert(connector, "2026-12-26T01:02:03.456Z")

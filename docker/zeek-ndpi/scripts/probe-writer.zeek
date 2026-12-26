@@ -4,6 +4,11 @@
 ##! Unix domain socket. notice is deliberately left on the default ASCII
 ##! writer and is never sent to the connector.
 ##!
+##! The site script also loads probe-community-id, which copies the connection
+##! Community ID (Zeek Community ID v1, from the stock community-id-logging
+##! policy) onto the ssl/http/dns/quic records. The connector reads the raw
+##! record's top-level community_id for the envelope and partition key.
+##!
 ##! The writer keeps a bounded per-stream in-memory queue and never blocks
 ##! Zeek's logging thread. Queue overflow and connector/Kafka failures drop
 ##! new records and are audited on stderr as "PROBE_UDS audit ...". There is
@@ -17,6 +22,7 @@
 @load base/protocols/http
 @load base/protocols/dns
 @load base/protocols/ssl
+@load ./probe-community-id
 
 module ProbeWriter;
 

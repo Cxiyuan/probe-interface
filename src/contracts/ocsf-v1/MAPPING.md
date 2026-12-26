@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Zeek `ts`（秒，float） | envelope `observed_at`（RFC3339 UTC，固定毫秒）+ `payload.time` | `int(round(ts*1000))`；conn 另做 `start_time` |
 | Zeek `uid` | envelope `zeek_uid` | files 无 `uid` 时取 `conn_uids[0]` |
-| Zeek `community_id` | envelope `community_id` | 不写 `payload.connection_info`，不写 `metadata` |
+| Zeek `community_id` | envelope `community_id` | Zeek Community ID v1（`community_id_v1`，seed 默认 0/base64）；conn.log 由 stock policy 产出，ssl/http/dns/quic 由 probe site 脚本从 `c$conn$community_id` 复制；缺失时不伪造。不写 `payload.connection_info`，不写 `metadata` |
 | Suricata `timestamp` | envelope `observed_at` + `payload.time` | 支持 `...+0000` / `...Z`，截到毫秒 |
 | Suricata `flow_id` | envelope `flow_id`（字符串） | 整数转字符串，不写 payload |
 | Zeek `flow_id` | envelope `flow_id=null` | Zeek 日志无原生 flow_id；参考 mapper 不伪造，writer/connector 如有来源可另行填充 |

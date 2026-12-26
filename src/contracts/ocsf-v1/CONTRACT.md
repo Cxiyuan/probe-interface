@@ -53,6 +53,13 @@ partition key 优先级（`contract.partition_key`）：`community_id` → `prob
 向前兼容旧/残缺 producer。mock broker 使用确定性 crc32 取模 4 分区，**不是** Kafka 生产
 partitioner，只用于展示同一 key 落到同一分区。
 
+`community_id` 的来源是 Zeek 侧，不在 connector 内计算：`policy/protocols/conn/community-id-logging`
+按 Zeek Community ID v1（`community_id_v1`，seed 默认 0、base64 默认开启）把 `community_id` 写进
+conn.log，probe site 脚本再把 `c$conn$community_id` 复制到 ssl/http/dns/quic 记录的顶层
+`community_id`。平台若临时用 5-tuple 兜底计算 community_id，那不属于本契约；probe 不自行
+计算、不伪造：记录没有该值时 envelope `community_id=null`，partition key 回退
+`probe_id + event_id`。
+
 ## 3. Payload pin
 
 | event_type | class_uid | class_name | category_uid | category_name | type_uid | activity_id | severity_id |

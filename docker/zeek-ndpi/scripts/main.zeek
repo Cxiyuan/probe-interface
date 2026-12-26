@@ -21,6 +21,12 @@ redef record connection += {
 	ndpi_tls_not_before: time &optional;
 	ndpi_tls_not_after: time &optional;
 	ndpi_quic_version: string &optional;
+	ndpi_ja3s: string &optional;
+	ndpi_ja3c: string &optional;
+	ndpi_ja4c: string &optional;
+	ndpi_tls_cert_sha1: string &optional;
+	ndpi_tls_alpn: string &optional;
+	ndpi_tls_alpn_offered: string &optional;
 };
 
 redef record Conn::Info += {
@@ -41,6 +47,12 @@ redef record Conn::Info += {
 	ndpi_tls_not_before: time &log &optional;
 	ndpi_tls_not_after: time &log &optional;
 	ndpi_quic_version: string &log &optional;
+	ndpi_ja3s: string &log &optional;
+	ndpi_ja3c: string &log &optional;
+	ndpi_ja4c: string &log &optional;
+	ndpi_tls_cert_sha1: string &log &optional;
+	ndpi_tls_alpn: string &log &optional;
+	ndpi_tls_alpn_offered: string &log &optional;
 };
 
 # conn.log is written at priority -5, after this default-priority handler.
@@ -83,4 +95,16 @@ event connection_state_remove(c: connection)
 		c$conn$ndpi_tls_not_after = c$ndpi_tls_not_after;
 	if ( c?$ndpi_quic_version )
 		c$conn$ndpi_quic_version = c$ndpi_quic_version;
+	if ( c?$ndpi_ja3s )
+		c$conn$ndpi_ja3s = c$ndpi_ja3s;
+	if ( c?$ndpi_ja3c )
+		c$conn$ndpi_ja3c = c$ndpi_ja3c;
+	if ( c?$ndpi_ja4c )
+		c$conn$ndpi_ja4c = c$ndpi_ja4c;
+	if ( c?$ndpi_tls_cert_sha1 )
+		c$conn$ndpi_tls_cert_sha1 = c$ndpi_tls_cert_sha1;
+	if ( c?$ndpi_tls_alpn )
+		c$conn$ndpi_tls_alpn = c$ndpi_tls_alpn;
+	if ( c?$ndpi_tls_alpn_offered )
+		c$conn$ndpi_tls_alpn_offered = c$ndpi_tls_alpn_offered;
 	}

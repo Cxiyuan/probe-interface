@@ -34,6 +34,23 @@ void Plugin::InitPostScript() {
     if ( ndpi_module_ == nullptr )
         zeek::reporter->FatalError("NDPI::Zeek: nDPI detection module initialization failed");
 
+    // JA3C needs the structured ClientHello (ciphers, extensions, groups, point
+    // formats). nDPI keeps it in flow->protos.tls_quic.ja_client, which is only
+    // allocated when tls.metadata.ja_data is enabled; the default is "disable"
+    // in nDPI 6.0. The buffer is per flow, owned and freed by nDPI
+    // (ndpi_free_flow), and costs roughly sizeof(ndpi_tls_client_info) per
+    // concurrently tracked TLS/DTLS/QUIC flow.
+    //
+    // Everything else the fingerprint columns need is on by default:
+    // tls.metadata.ja3s_fingerprint, tls.metadata.ja4c_fingerprint,
+    // tls.metadata.sha1_fingerprint, tls.metadata.alpn_negotiated.
+    const ndpi_cfg_error ja_data_rc =
+        ndpi_set_config(ndpi_module_, "tls", "metadata.ja_data", "enable");
+    if ( ja_data_rc != NDPI_CFG_OK )
+        zeek::reporter->Warning(
+            "NDPI::Zeek: cannot enable tls.metadata.ja_data (rc=%d); ndpi_ja3c will stay unset",
+            static_cast<int>(ja_data_rc));
+
     if ( ndpi_finalize_initialization(ndpi_module_) != 0 ) {
         ndpi_exit_detection_module(ndpi_module_);
         ndpi_module_ = nullptr;

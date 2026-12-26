@@ -59,6 +59,16 @@ private:
     double tls_not_after_ = 0;
     bool tls_not_before_known_ = false;
     bool tls_not_after_known_ = false;
+
+    // TLS fingerprints and ALPN (W34). Every one of these values is a
+    // non-empty token when it was observed, so an empty string doubles as the
+    // "not observed" marker and no extra known flag is needed.
+    std::string ja3s_;
+    std::string ja3c_;
+    std::string ja4c_;
+    std::string tls_cert_sha1_;
+    std::string tls_alpn_;
+    std::string tls_alpn_offered_;
 };
 
 }  // namespace ndpi_zeek

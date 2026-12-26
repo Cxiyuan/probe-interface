@@ -284,8 +284,49 @@ writer e2e 的任务中补充。
   `ndpi_tls_alpn=h2`、`ndpi_tls_alpn_offered=h2,http/1.1`。
 - 只校验格式不校验摘要值：nDPI 在算 JA4 时会对 `ja_client` 的
   cipher/extension 数组做升序排序（§8.5），JA3C 前像不是 ClientHello 原始顺序，
-  钉一个 golden MD5 等于把一个 nDPI 内部细节冻结进测试，反而更脆。
+  钉一个 golden MD5 等于把一个 nDPI 内部细节冻结进测试，反而更脆。摘要语义
+  改用下面的 CI 观测值 + 前像反推给出可复核证据，不进断言。
 - 已有 M1 断言未放宽：`M1_METADATA` 一字未改，只多了上面的全局格式检查。
+
+CI 实测（PR #136，代码提交 `6ebad75`）：`zeek-ndpi` run **51998849102**
+（image-smoke / plugin-clang-tidy / plugin-sanitizer(ASan+UBSan) 全绿，日志同时出现
+`NDPI::Zeek M1 pcap assertions passed` 与 `NDPI::Zeek M2a metadata assertions passed`）；
+`zeek-writer` run **51998849134**（writer-core / writer-e2e 全绿，仍为 31 envelopes）；
+`ci` run **51998849110** 16 个 job 全绿。push 事件对应 run 51998823666 /
+51998823608 / 51998823701 同样全绿。
+
+image-smoke 实际写出的值（`conn.log` 摘要，未赋值的列 Zeek 写 `-`）：
+
+| 流 | 场景 | `ndpi_ja3s` | `ndpi_ja3c` | `ndpi_ja4c` | `ndpi_tls_cert_sha1` | `ndpi_tls_alpn` / `_offered` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 40001 | TLS1.2 + SNI | `174e7e49…` | `a86cacd8…` | `t12d0406h2_93657e4f18b9_64360b09012c` | `-` | `-` / `h2,http/1.1` |
+| 40002 | TLS1.3 + SNI | `cce84e7a…` | `7b7d8f57…` | `t13d0406h2_77f0cd3447db_64360b09012c` | `-` | `-` / `h2,http/1.1` |
+| 41003 | TLS1.2 无 SNI | `174e7e49…` | `be9f6ed5…` | `t12i0405h2_93657e4f18b9_64360b09012c` | `-` | `-` / `h2,http/1.1` |
+| 41005 | DTLS 单包 | `-` | `-` | `-` | `-` | `-` / `-` |
+| 41006 | QUIC v1 skeleton | `-` | `-` | `-` | `-` | `-` / `-` |
+| 41007 | 半开（无 CH/SH） | `-` | `-` | `-` | `-` | `-` / `-` |
+| 42001 | m2a TLS1.2 + 自签证书 + ALPN h2 | `89641561…` | `a86cacd8…` | `t12d0406h2_93657e4f18b9_64360b09012c` | `c0cfd3ca4528f85c46588be44e32ef93b5bf3a9f` | `h2` / `h2,http/1.1` |
+
+这些值可以互相印证，也把 §8.5 的排序限制变成可观测量：
+
+- 42001 与 40001 的 `ndpi_ja3c` 相同（两条 ClientHello 只差 SNI 字符串，而 JA3
+  不含 SNI 内容）；41003 少了 SNI 扩展，值就变了 —— 说明 JA3C 确实由 ClientHello
+  内容决定，不是常量。
+- 用 CI 观测值反推前像：
+  `md5("771,156-157-49199-49200,0-10-11-13-16-43,29-23-24,0")` =
+  `a86cacd8cbd10d8450c36eae4cc4e57a`（与 40001/41001/41002/41011/42001 一致）；
+  若按 ClientHello 原始顺序（cipher `49199-49200-156-157`、extension
+  `0-16-10-11-13-43`）算则是 `6c873ddd289fd3d51defb7fb14e63a5d` —— 差就差在
+  nDPI 的 `qsort`。41003 同理：
+  `md5("771,156-157-49199-49200,10-11-13-16-43,29-23-24,0")` =
+  `be9f6ed5059ff38883a28ce22a6e7f5a`。
+- 42001 的 `ndpi_ja3s`（`89641561…`）与 40001（`174e7e49…`）不同：m2a 的
+  ServerHello 多了 ALPN 扩展，JA3S 前像从 `771,49295,` 变成 `771,49295,16`。
+- 41005/41006/41007 的三类指纹列全为 `-`：DTLS/QUIC 的握手在这个 fixture 里
+  没有走到 `ja_client` 拷贝（也没有可解密的 QUIC Initial），半开连接根本没有
+  握手 —— 未观测就保持 unset，没有伪造值。
+
+本文档的回填提交只修改 DESIGN.md，不改代码、fixture 或断言。
 
 ### 8.5 限制与语义
 
@@ -298,7 +339,7 @@ writer e2e 的任务中补充。
 | `ja4_client` 是 nDPI 的渲染结果 | 36 字符：`t`/`d`/`q` + 2 位版本 + `d`/`i` + 2 位 cipher 数 + 2 位 extension 数 + ALPN 首尾字符 + `_` + 12 位 hex + `_` + 12 位 hex；与官方 JA4 字典写法绑定 nDPI 实现 | 原样输出，不二次规范化 |
 | ALPN 缺失 | 服务器不回 ALPN、QUIC 未解密、老式 TLS 时 `ndpi_tls_alpn` 为空；ClientHello 没有 ALPN 扩展时 offered 也为空 | 空 = 未观测，写 `-` |
 | `ja_data` 的内存成本 | 每条并发 TLS/DTLS/QUIC 流多一个 `ndpi_tls_client_info`（约 2 KB：7×128 个 `u_int16_t` 列表 + 2 个 256 字节缓冲） | 由 nDPI 在 `ndpi_free_flow()` 里释放；这是拿到 JA3C 的必要代价 |
-| DTLS | ALPN/JA3C 与 TLS 共用同一套字段；DTLS 的 ClientHello 在 fixture 里不带 ALPN | 与 TLS 同语义，缺失写 `-` |
+| DTLS | ALPN/JA3C 与 TLS 共用同一套字段；M1 的 DTLS fixture 是单个 ClientHello，nDPI 在这个形态下没有走到 `ja_client` 拷贝 | 与 TLS 同语义；观测不到就写 `-`（CI 实测 41005 的 6 列全为 `-`） |
 | 证书链第 2 张及以后、信任状态 | 不在本轮 | 见 §6 |
 
 ### 8.6 M2a 之后的待办

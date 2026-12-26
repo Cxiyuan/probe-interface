@@ -201,10 +201,21 @@ WP0 需给出：
   `seq`）；manifest 记录 `first_sequence`/`last_sequence`、事件数、字节数、`oldest/newest_observed_ms`、
   `key_id` 与整段 SHA-256。无 `event_id`（writer/缓存都不生成，connector 逐帧生成）。
 - 提交：`fsync(open)` → `close` → 计算 SHA-256 → `rename(.open → .seg)` → fsync 目录 →
-  写 manifest（tmp 0600 + fsync + rename + fsync 目录）。崩溃只可能留下：
-  `.open`（丢弃）、已 rename 但未入 manifest 的 `.seg`（按孤儿丢弃）、旧 manifest（tmp 被清理）。
+  写 manifest（tmp 0600 + fsync + rename + fsync 目录）。**manifest 才是提交点**：写入成功前
+  不把该段发布进内存可投递状态（`segments_`/`undelivered_*`），也不清空 `open_*`/`open_dek_`。
+  manifest 写失败（含 rename 后的目录 fsync 失败）时把 `.seg` rename 回 `.open` 并重新打开
+  append fd，段保持可重试（close/下次 rotate 再提交），事件不计 dropped；**只有回退 rename
+  也失败**时才把整段 events/bytes 一次性计入 `dropped_new_events/bytes`、审计
+  `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/原因，尽力 unlink 文件），绝不留下未入 manifest、
+  下次恢复会被无计数丢弃的 `.seg`。段要么可投递、要么计入 dropped，二者只取其一。
+  崩溃只可能留下：`.open`（丢弃）、已 rename 但未入 manifest 的 `.seg`（孤儿，删除前审计解码出的
+  events/bytes）、旧 manifest（tmp 被清理）。
 - 恢复：只信任 manifest 中“文件存在且大小精确匹配”的段；`.open` 删除并审计
-  `CACHE_DISCARD_OPEN`；无 manifest 条目的 `.seg` 删除并审计 `CACHE_DISCARD_ORPHAN`；
+  `CACHE_DISCARD_OPEN`；无 manifest 条目的 `.seg`（崩溃窗口孤儿）先用段内 DEK 解码，
+  删除前审计 `CACHE_DISCARD_ORPHAN segments=N known_events=… known_bytes=…
+  unknown_segments=… unknown_bytes=…`：可解码段给出精确事件/字节，不可解码段给出 stat 文件大小。
+  `open()` 同对象重试（上次 append/commit 失败后）在恢复开头关闭并清零遗留的 open fd/计数，
+  再从 manifest 重建；否则 append 会写进恢复已 unlink 的 `.open` inode。
   manifest 损坏则清空该 stream 目录重置并审计 `CACHE_MANIFEST_CORRUPT`（manifest 是唯一权威，
   不投递不可信数据）。manifest 中 `state=delivered` 但文件尚在（崩溃在 unlink 前）的段
   **不会重放**，`close()` 正常清理时删除。大小与 manifest 不符的段视为缺失：审计
@@ -220,12 +231,14 @@ WP0 需给出：
   （条目与文件都保留），避免瞬时 EMFILE/EIO 把未投递数据当成损坏清掉。cache 目录内的
   manifest、manifest.tmp、`.open`、`.seg` 与 KEK 全部以 `O_NOFOLLOW` 打开，目录本身用
   `lstat` 拒绝符号链接；`cache_root=/` 在配置解析期直接拒绝（否则会被规范化成空串，缓存落入
-  `/zeek/<stream>`）。
+  `/zeek/<stream>`）。注意 `ensure_directory` 只对**最终路径分量**做 `lstat` 拒绝 symlink，
+  上级路径前缀不逐级校验，必须由部署保证可信（见 §11.5 部署注记）。
 - `open` 段崩溃语义：硬崩溃直接丢弃，不投递；进程正常 `close()`/`DoFinish()`/析构时
   `close()` 会把 open 段提交为 committed，**即使 store 已因淘汰/磁盘错误 unavailable** 也提交
-  完整前缀并审计 `CACHE_CLOSE_COMMITTED`；提交失败（rename 或写 manifest 失败，或记录写入失败后
-  `ftruncate` 也失败导致段不可提交）时尾部事件计入 `dropped_new_events/bytes` 并审计
-  `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/reason），不再静默消失。单条记录写失败后先
+  完整前缀并审计 `CACHE_CLOSE_COMMITTED`；提交失败时先按上一条回退为 `.open` 重试，仍失败
+  （rename/回退/写 manifest 失败，或记录写入失败后 `ftruncate` 也失败导致段不可提交）则尾部事件
+  计入 `dropped_new_events/bytes` 并审计 `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/reason），
+  不再静默消失。单条记录写失败后先
   `ftruncate` 回退到上一条记录边界，使段仍以完整记录结尾；`ftruncate` 失败则标记该 open 段
   不可提交（审计 `CACHE_OPEN_TRUNCATE_FAILED`，拒绝后续 append 与 rotate），绝不把半条记录
   写进 committed 段。header-only 的 `.open` 在 close/rotate 时直接 unlink。
@@ -280,7 +293,8 @@ WP0 需给出：
   若该文件被替换为新鲜 `state=C`，writer 会在一个状态检查周期（默认 500 ms）内停写缓存；
   被替换为 `state=A` 则会在下一次分类或批次复查时恢复缓存写入。缓解：状态文件由 connector
   以 0600 写在同一 connector/writer 共享卷内，writer 只读；部署须保证该路径不能被其他进程
-  写入（pid/boot_id 校验列在 §11.8）。
+  写入（pid/boot_id 校验列在 §11.8）。读取上限为 64 KiB（`read_state_file`）：更大的文件会被
+  截断，JSON 解析失败按 unknown 处理（即按 B 缓存），不会把截断内容误判成新鲜的 C/A。
 - **关闭**：`finish()` 只有在“最后分类为 B + 缓存可用 + 非控制 C”时把内存残留追加到缓存并
   审计 `CACHE_FINISH_FLUSH`；A 或 C 一律丢弃（计入 `dropped_finish`）。已提交段留在磁盘，
   下次启动 `CACHE_RECOVERED` + 排空。
@@ -316,7 +330,9 @@ WP0 需给出：
 - **部署注记**：`cache_enabled` 默认开启，目录默认 `/xbits/data/cache/kafka-logs-push`，
   KEK 默认 `/xbits/etc/probe/cache-key`。若部署未挂载 `/xbits`，缓存会落在容器可写层：
   pod 重启即丢失、且占用容器磁盘（KEK 缺失时则 `CACHE_UNAVAILABLE reason=key`，降级为
-  有界内存队列）。生产部署必须挂载 `/xbits` 并保证 KEK 就位。
+  有界内存队列）。生产部署必须挂载 `/xbits` 并保证 KEK 就位。目录创建只对最终分量做
+  symlink 检查（§11.2），因此 `/xbits` 及其上级前缀必须由部署正确挂载且不可被其他进程替换
+  （不要把它放在攻击者可写的符号链接路径下）。
 
 ### 11.6 审计事件（已实现）
 
@@ -329,11 +345,13 @@ WP0 需给出：
 - 排空：`CACHE_DRAIN_START`、`CACHE_DRAIN_PROGRESS`（每段）、`CACHE_DRAIN_COMPLETE`（每 episode）、
   `CACHE_DRAIN_FAILED`（1s 限频）、`CACHE_DRAIN_ABORT`。
 - 完整性/淘汰：`CACHE_SEGMENT_DELIVERED`（每段）、`CACHE_EVICT_UNDELIVERED`（每段）、
-  `CACHE_DROP_NEW`（store 1/1024，writer 1/64）、`CACHE_DISCARD_OPEN`、`CACHE_DISCARD_ORPHAN`、
+  `CACHE_DROP_NEW`（store 1/1024，writer 1/64）、`CACHE_DISCARD_OPEN`、
+  `CACHE_DISCARD_ORPHAN`（segments/known_events/known_bytes/unknown_segments/unknown_bytes）、
   `CACHE_MANIFEST_CORRUPT`、`CACHE_SEGMENT_MISSING`、`CACHE_CORRUPT_SEGMENT`。
 - 故障与恢复细节：`CACHE_SEGMENT_STAT_FAILED`（fail closed，含 segment/errno）、
   `CACHE_SEGMENT_SIZE_MISMATCH`（expected/actual，立即删除）、`CACHE_OPEN_TRUNCATE_FAILED`、
-  `CACHE_CLOSE_COMMITTED`、`CACHE_OPEN_TAIL_LOST`（events/bytes/reason）、
+  `CACHE_CLOSE_COMMITTED`、`CACHE_OPEN_TAIL_LOST`（events/bytes/reason；既覆盖 close 时不可提交
+  的 open 尾部，也覆盖 manifest 写失败且 `.seg → .open` 回退失败时的整段丢弃）、
   `CACHE_STATVFS_FAILED`（1/1024 限频）。
 - `stats`/`final`/`CLASSIFIED_B` 行内含 cache 字节/事件/最旧 `observed_at`/淘汰/丢弃/排空计数。
 - **未实现**：健康接口/指标端点（BFF 可用的 `cache_unavailable` 字段）。当前只能从审计日志解释，
@@ -364,8 +382,8 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 | F4 | 是 | `client_c_state_never_writes_the_cache`；e2e C 窗口 sink 不变、无新段、无 `CACHE_STORED`/`CACHE_DRAIN_*` |
 | F5 | 否（connector 侧 3 次/30s 自动拉起） | 不在本切片；e2e 只验证状态文件恢复 A 后 writer 继续 |
 | F6 | 是 | `cache_evicts_oldest_undelivered_under_pressure`、`cache_eviction_deletes_delivered_segments_before_undelivered`、`cache_never_deletes_the_open_segment_and_drops_new` |
-| F7 | 部分（ENOSPC 注入未做） | 密钥/相对路径/淘汰失败 → unavailable；`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_close_commits_prefix_when_unavailable`、`cache_close_accounts_lost_open_tail`（只读目录）；系统调用级 ENOSPC 注入未做 |
-| F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_segment_size_mismatch_is_removed_immediately`、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
+| F7 | 部分（ENOSPC 注入未做） | 密钥/相对路径/淘汰失败 → unavailable；`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_manifest_failure_after_rename_keeps_segment_retryable`（rename 成功后 manifest 写失败 → 回退 `.open` 重试，close 提交）、`cache_open_retry_after_append_failure_rebuilds_open_state`、`cache_close_commits_prefix_after_eviction_failure`、`cache_close_accounts_lost_open_tail`（只读目录）；系统调用级 ENOSPC 注入未做 |
+| F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_segment_size_mismatch_is_removed_immediately`、`cache_discard_orphan_reports_decodable_events`（孤儿按解码 events/bytes 审计）、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
 | F9 | 否（同盘 spool 挤占） | 依赖 spool/watermark，未实现 |
 | F10 | 部分 | e2e C：connector 先置 C 再回 `KAFKA_UNAVAILABLE`，writer 不写缓存；单测 `client_fresh_control_c_suppresses_cache_until_it_clears`、`client_stale_control_c_does_not_suppress_cache`、`client_fresh_control_c_stops_the_cache_between_batches`（排空中途复查）；连接正常时仍只认数据面 C（§11.4 差异 1） |
 | F11 | 是（审计名调整） | `client_stale_control_c_does_not_suppress_cache`：过期 C → B，`CLASSIFIED_B control=unknown` |
@@ -384,7 +402,9 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 6. Kafka TLS/SASL/ACL/retention（connector 侧；e2e 目前仍是 mock Kafka 明文）。
 7. F5 自动恢复阈值（3 次/30s）与 F12 控制面降级直写判定。
 8. 只读目录/ENOSPC 故障注入（F7 完整化）：已补只读目录下的 close 前缀提交、open 尾部丢失计数、
-   manifest/段文件 I/O fail-closed 用例；ENOSPC 注入仍未做。进程内 reopen 已改为先 close 旧
-   store（不再丢弃 open 尾部）；硬崩溃丢弃 `.open` 仍按 §11.2 设计。
+   manifest/段文件 I/O fail-closed、rename 成功后 manifest 写失败的回退与整段丢失计数用例；
+   ENOSPC 注入仍未做。进程内 reopen 已改为先 close 旧 store（不再丢弃 open 尾部）；同对象
+   `open()` 重试会重置 open 状态（硬崩溃丢弃 `.open` 仍按 §11.2 设计）。rename 与 manifest
+   写入之间的硬崩溃窗口仍只做审计（孤儿解码 events/bytes），不计入 `dropped_new`。
 9. 控制状态文件的 `pid`/`boot_id`/`epoch` 校验（§11.4 残余风险）：当前只校验 `state` 字段与
    mtime 新鲜度。

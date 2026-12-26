@@ -125,16 +125,17 @@ bool parse_u64_text(std::string_view text, std::uint64_t& out) {
     if (text.empty()) {
         return false;
     }
+    constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t value = 0;
     for (const char digit : text) {
         if (digit < '0' || digit > '9') {
             return false;
         }
-        const std::uint64_t next = value * 10U + static_cast<std::uint64_t>(digit - '0');
-        if (next < value) {
+        const std::uint64_t next_digit = static_cast<std::uint64_t>(digit - '0');
+        if (value > (kMax - next_digit) / 10U) {
             return false;
         }
-        value = next;
+        value = value * 10U + next_digit;
     }
     out = value;
     return true;
@@ -659,15 +660,23 @@ CacheStore::ManifestStatus CacheStore::load_manifest(Manifest& manifest, std::st
     return ManifestStatus::kLoaded;
 }
 
-bool CacheStore::write_manifest(std::string& error) {
+std::string CacheStore::manifest_text(const SegmentMeta* pending) const {
+    std::uint64_t next_segment = next_segment_;
+    std::uint64_t next_sequence = next_sequence_;
+    if (pending != nullptr) {
+        // The pending segment is durable on disk but not yet in segments_;
+        // the persisted counters must already account for it so a crash right
+        // after this write recovers a consistent view.
+        next_segment = std::max(next_segment, pending->id + 1U);
+        next_sequence = std::max(next_sequence, pending->last_sequence + 1U);
+    }
     std::string text = "probe-egress-cache 1\n";
     if (!key_id_.empty()) {
         text += "key_id=" + hex_encode(key_id_) + "\n";
     }
-    text += "next_segment=" + std::to_string(next_segment_) + "\n";
-    text += "next_sequence=" + std::to_string(next_sequence_) + "\n";
-    for (const auto& entry : segments_) {
-        const SegmentMeta& meta = entry.second;
+    text += "next_segment=" + std::to_string(next_segment) + "\n";
+    text += "next_sequence=" + std::to_string(next_sequence) + "\n";
+    const auto append_segment = [&text](const SegmentMeta& meta) {
         text += "segment id=" + std::to_string(meta.id);
         text += meta.delivered ? " state=delivered" : " state=committed";
         text += " bytes=" + std::to_string(meta.file_bytes);
@@ -679,7 +688,22 @@ bool CacheStore::write_manifest(std::string& error) {
         text += " key_id=" + hex_encode(meta.key_id);
         text += " sha256=" + hex_encode(meta.sha256);
         text += "\n";
+    };
+    for (const auto& entry : segments_) {
+        append_segment(entry.second);
     }
+    if (pending != nullptr) {
+        append_segment(*pending);
+    }
+    return text;
+}
+
+bool CacheStore::write_manifest(std::string& error) {
+    return write_manifest(nullptr, error);
+}
+
+bool CacheStore::write_manifest(const SegmentMeta* pending, std::string& error) {
+    const std::string text = manifest_text(pending);
 
     const std::string path = manifest_path(config_.directory);
     const std::string temp_path = path + ".tmp";
@@ -719,6 +743,11 @@ bool CacheStore::write_manifest(std::string& error) {
 }
 
 bool CacheStore::recover(std::string& error) {
+    // P2-1: this may be a same-object retry after append/commit failed. The
+    // previous open-segment fd/counters refer to a file this recovery is
+    // about to discard (or already unlinked); start from a clean open state
+    // so append() opens a fresh segment instead of writing into a dead inode.
+    reset_open_state();
     Manifest manifest;
     const ManifestStatus manifest_status = load_manifest(manifest, error);
     if (manifest_status == ManifestStatus::kIoError) {
@@ -771,6 +800,14 @@ bool CacheStore::recover(std::string& error) {
 
     std::uint64_t discarded_open = 0;
     std::uint64_t discarded_orphan = 0;
+    // Orphan accounting (P2-4): a decodable `.seg` gives the exact event and
+    // byte counts that were lost; an undecodable one can only be reported by
+    // its file size. Never discard an orphan without saying how much data it
+    // held.
+    std::uint64_t orphan_events = 0;
+    std::uint64_t orphan_bytes = 0;
+    std::uint64_t orphan_unknown_segments = 0;
+    std::uint64_t orphan_unknown_bytes = 0;
     for (const auto& entry : list_segments(config_.directory)) {
         const std::uint64_t id = entry.first;
         const bool open = entry.second;
@@ -785,9 +822,36 @@ bool CacheStore::recover(std::string& error) {
         if (!exists || manifest.segments.find(id) == manifest.segments.end()) {
             // Committed file without a manifest entry: the crash happened
             // between rename and manifest update; the segment was never
-            // committed, so it must not be delivered.
+            // committed, so it must not be delivered. Decode it first (it
+            // still carries a valid per-segment DEK) so the discard is
+            // accounted with real events/bytes where possible.
+            struct stat info {};
+            std::uint64_t file_bytes = 0;
+            if (::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode)) {
+                file_bytes = static_cast<std::uint64_t>(info.st_size);
+            }
+            std::string data;
+            std::string decode_error;
+            std::uint64_t events = 0;
+            bool decoded = false;
+            if (read_file_limited(path, kMaxSegmentFileBytes, data, decode_error) ==
+                FileReadStatus::kOk) {
+                std::string parse_error;
+                decoded = decode_segment(data, id, nullptr, nullptr, events, parse_error) ==
+                          LoadStatus::kLoaded;
+                if (decoded) {
+                    file_bytes = data.size();
+                }
+            }
             if (::unlink(path.c_str()) == 0) {
                 ++discarded_orphan;
+                if (decoded) {
+                    orphan_events += events;
+                    orphan_bytes += file_bytes;
+                } else {
+                    ++orphan_unknown_segments;
+                    orphan_unknown_bytes += file_bytes;
+                }
             }
         }
     }
@@ -795,7 +859,12 @@ bool CacheStore::recover(std::string& error) {
         audit("CACHE_DISCARD_OPEN", "segments=" + std::to_string(discarded_open));
     }
     if (discarded_orphan > 0) {
-        audit("CACHE_DISCARD_ORPHAN", "segments=" + std::to_string(discarded_orphan));
+        audit("CACHE_DISCARD_ORPHAN",
+              "segments=" + std::to_string(discarded_orphan) +
+                  " known_events=" + std::to_string(orphan_events) +
+                  " known_bytes=" + std::to_string(orphan_bytes) +
+                  " unknown_segments=" + std::to_string(orphan_unknown_segments) +
+                  " unknown_bytes=" + std::to_string(orphan_unknown_bytes));
     }
 
     segments_.clear();
@@ -1114,7 +1183,8 @@ bool CacheStore::rotate_locked(std::string& error) {
         return false;
     }
     open_fd_ = -1;
-    open_dek_.clear();
+    // open_dek_ / open_* are intentionally kept: until the manifest names the
+    // segment the commit can still be rolled back to `.open` and retried.
 
     const std::string open_path = segment_path(id, true);
     const std::string final_path = segment_path(id, false);
@@ -1124,10 +1194,6 @@ bool CacheStore::rotate_locked(std::string& error) {
     }
     if (::rename(open_path.c_str(), final_path.c_str()) != 0) {
         error = "cannot rename committed segment: " + std::string(std::strerror(errno));
-        return false;
-    }
-    if (!fsync_directory(config_.directory)) {
-        error = "cannot fsync cache directory after segment rename";
         return false;
     }
 
@@ -1143,6 +1209,21 @@ bool CacheStore::rotate_locked(std::string& error) {
     meta.key_id = key_id_;
     meta.sha256 = std::move(digest);
 
+    // P1: the manifest is the commit point. Do not publish the segment into
+    // segments_/undelivered_* and do not clear open_* until it is durable in
+    // the manifest; otherwise a manifest failure would leave a `.seg` that is
+    // deliverable in memory but an uncounted orphan after a restart.
+    if (!fsync_directory(config_.directory)) {
+        return abort_commit_locked(id, events, bytes,
+                                   "cannot fsync cache directory after segment rename",
+                                   error);
+    }
+    std::string manifest_error;
+    if (!write_manifest(&meta, manifest_error)) {
+        return abort_commit_locked(id, events, bytes, manifest_error, error);
+    }
+
+    // The manifest names the segment: it is committed. Publish it in memory.
     segments_.emplace(id, meta);
     undelivered_order_.push_back(id);
     std::sort(undelivered_order_.begin(), undelivered_order_.end());
@@ -1151,20 +1232,100 @@ bool CacheStore::rotate_locked(std::string& error) {
     total_segment_bytes_ += bytes;
     next_segment_ = std::max(next_segment_, id + 1U);
     next_sequence_ = std::max(next_sequence_, last_sequence + 1U);
+    reset_open_state();
+    publish_stats();
+    return true;
+}
+
+bool CacheStore::rollback_commit_locked(std::uint64_t id, std::string& error) {
+    const std::string open_path = segment_path(id, true);
+    const std::string final_path = segment_path(id, false);
+    if (::rename(final_path.c_str(), open_path.c_str()) != 0) {
+        error = "cannot roll back committed segment rename: " +
+                std::string(std::strerror(errno));
+        return false;
+    }
+    // Reopen for appends so a later rotate/close retries the same records.
+    // When this fails the file is still named `.open`; append() then stops
+    // the cache and close() accounts the tail via CACHE_OPEN_TAIL_LOST.
+    const int fd =
+        ::open(open_path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        open_fd_ = fd;
+    }
+    // Persist the rolled-back name; a crash before this point may leave the
+    // `.seg` behind, which recovery now audits with its decoded events/bytes.
+    (void)fsync_directory(config_.directory);
+    return true;
+}
+
+bool CacheStore::abort_commit_locked(std::uint64_t id, std::uint64_t events,
+                                     std::uint64_t bytes, const std::string& reason,
+                                     std::string& error) {
+    std::string rollback_error;
+    if (rollback_commit_locked(id, rollback_error)) {
+        error = reason + " (segment " + std::to_string(id) +
+                " rolled back to open for retry)";
+        return false;
+    }
+    // The `.seg` can neither enter the manifest nor be renamed back. Never
+    // leave it behind for recovery to discard without a count: account the
+    // whole segment exactly once and remove it. The file is complete (fsync +
+    // close succeeded) but without a manifest entry it is not deliverable.
+    const std::string final_path = segment_path(id, false);
+    bool removed = ::unlink(final_path.c_str()) == 0;
+    const int unlink_errno = removed ? 0 : errno;
+    if (!removed && unlink_errno == ENOENT) {
+        removed = true;
+    }
+    std::string audit_detail =
+        "segment=" + std::to_string(id) + " events=" + std::to_string(events) +
+        " bytes=" + std::to_string(bytes) + " reason=" + reason + "; " +
+        rollback_error;
+    if (!removed) {
+        audit_detail += " (segment file could not be removed: " +
+                        std::string(std::strerror(unlink_errno)) + ")";
+    }
+    stat_dropped_new_ += events;
+    stat_dropped_new_bytes_ += bytes;
+    reset_open_state();
+    audit("CACHE_OPEN_TAIL_LOST", audit_detail);
+    publish_stats();
+    error = reason + "; cannot roll back committed segment " + std::to_string(id) +
+            ": " + rollback_error + " (events=" + std::to_string(events) +
+            " bytes=" + std::to_string(bytes) + " counted as dropped)";
+    return false;
+}
+
+void CacheStore::reset_open_state() {
+    if (open_fd_ >= 0) {
+        (void)::close(open_fd_);
+        open_fd_ = -1;
+    }
+    open_id_ = 0;
     open_bytes_ = 0;
     open_events_ = 0;
     open_first_sequence_ = 0;
     open_last_sequence_ = 0;
     open_oldest_observed_ms_ = 0;
     open_newest_observed_ms_ = 0;
-    publish_stats();
+    open_dek_.clear();
+    open_uncommittable_ = false;
+    stat_open_bytes_.store(0, std::memory_order_relaxed);
+}
 
-    std::string manifest_error;
-    if (!write_manifest(manifest_error)) {
-        error = manifest_error;
-        return false;
-    }
-    return true;
+void CacheStore::account_lost_open_tail(const std::string& reason) {
+    const std::uint64_t lost_id = open_id_;
+    const std::uint64_t lost_events = open_events_;
+    const std::uint64_t lost_bytes = open_bytes_;
+    stat_dropped_new_ += lost_events;
+    stat_dropped_new_bytes_ += lost_bytes;
+    reset_open_state();
+    audit("CACHE_OPEN_TAIL_LOST",
+          "segment=" + std::to_string(lost_id) +
+              " events=" + std::to_string(lost_events) +
+              " bytes=" + std::to_string(lost_bytes) + " reason=" + reason);
+    publish_stats();
 }
 
 bool CacheStore::commit_open(std::string& error) {
@@ -1387,6 +1548,8 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
                                     std::vector<std::string>& payloads,
                                     std::vector<std::uint64_t>& sequences,
                                     std::string& error) {
+    payloads.clear();
+    sequences.clear();
     if (meta.file_bytes == 0 || meta.file_bytes > kMaxSegmentFileBytes) {
         error = "segment size out of range";
         return LoadStatus::kCorrupt;
@@ -1424,6 +1587,26 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
         error = "segment checksum mismatch";
         return LoadStatus::kCorrupt;
     }
+    std::uint64_t events = 0;
+    const LoadStatus status =
+        decode_segment(data, meta.id, &payloads, &sequences, events, error);
+    if (status != LoadStatus::kLoaded) {
+        return status;
+    }
+    if (payloads.size() != meta.events || sequences.empty() ||
+        sequences.front() != meta.first_sequence ||
+        sequences.back() != meta.last_sequence) {
+        error = "record counters do not match the manifest";
+        return LoadStatus::kCorrupt;
+    }
+    return LoadStatus::kLoaded;
+}
+
+LoadStatus CacheStore::decode_segment(const std::string& data, std::uint64_t segment_id,
+                                      std::vector<std::string>* payloads,
+                                      std::vector<std::uint64_t>* sequences,
+                                      std::uint64_t& events, std::string& error) {
+    events = 0;
     if (data.size() < kSegmentHeaderBytes) {
         error = "segment shorter than its header";
         return LoadStatus::kCorrupt;
@@ -1461,11 +1644,14 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
     const std::string wrapped(cursor + offset, wrapped_len);
     offset += wrapped_len;
     std::string dek;
+    std::string crypto_error;
     if (!crypto::unwrap_key(key_, nonce, wrapped, dek, crypto_error)) {
         error = "cannot unwrap segment DEK: " + crypto_error;
         return LoadStatus::kCorrupt;
     }
 
+    std::uint64_t previous_sequence = 0;
+    bool have_sequence = false;
     while (offset < data.size()) {
         if (data.size() - offset < 4) {
             error = "truncated record length";
@@ -1482,7 +1668,7 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
         const std::string sealed(cursor + offset, record_len - kNonceBytes);
         offset += record_len - kNonceBytes;
         std::string aad;
-        append_u64(aad, meta.id);
+        append_u64(aad, segment_id);
         std::string plaintext;
         if (!crypto::open(dek, record_nonce, sealed, aad, plaintext, crypto_error)) {
             error = "record authentication failed";
@@ -1499,19 +1685,18 @@ LoadStatus CacheStore::read_segment(const SegmentMeta& meta,
             error = "record payload length mismatch";
             return LoadStatus::kCorrupt;
         }
-        payloads.emplace_back(plaintext.data() + kPlaintextHeaderBytes, payload_len);
-        sequences.push_back(sequence);
-    }
-    if (payloads.size() != meta.events || sequences.empty() ||
-        sequences.front() != meta.first_sequence ||
-        sequences.back() != meta.last_sequence) {
-        error = "record counters do not match the manifest";
-        return LoadStatus::kCorrupt;
-    }
-    for (std::size_t i = 1; i < sequences.size(); ++i) {
-        if (sequences[i] <= sequences[i - 1]) {
+        if (have_sequence && sequence <= previous_sequence) {
             error = "record sequences are not increasing";
             return LoadStatus::kCorrupt;
+        }
+        previous_sequence = sequence;
+        have_sequence = true;
+        ++events;
+        if (payloads != nullptr) {
+            payloads->emplace_back(plaintext.data() + kPlaintextHeaderBytes, payload_len);
+        }
+        if (sequences != nullptr) {
+            sequences->push_back(sequence);
         }
     }
     return LoadStatus::kLoaded;
@@ -1611,27 +1796,7 @@ void CacheStore::close() {
     if (!committed && open_events_ > 0) {
         // The tail never reached the manifest. Account it as dropped and
         // report it instead of letting the destructor discard it silently.
-        const std::uint64_t lost_id = open_id_;
-        const std::uint64_t lost_events = open_events_;
-        const std::uint64_t lost_bytes = open_bytes_;
-        if (open_fd_ >= 0) {
-            ::close(open_fd_);
-            open_fd_ = -1;
-        }
-        stat_dropped_new_ += lost_events;
-        stat_dropped_new_bytes_ += lost_bytes;
-        open_bytes_ = 0;
-        open_events_ = 0;
-        open_first_sequence_ = 0;
-        open_last_sequence_ = 0;
-        open_oldest_observed_ms_ = 0;
-        open_newest_observed_ms_ = 0;
-        open_dek_.clear();
-        audit("CACHE_OPEN_TAIL_LOST",
-              "segment=" + std::to_string(lost_id) +
-                  " events=" + std::to_string(lost_events) +
-                  " bytes=" + std::to_string(lost_bytes) + " reason=" +
-                  (commit_error.empty() ? std::string("unknown") : commit_error));
+        account_lost_open_tail(commit_error.empty() ? "unknown" : commit_error);
     }
     if (rotate_attempted && !committed) {
         audit("CACHE_COMMIT_FAILED", "during close: " + commit_error);

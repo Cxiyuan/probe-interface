@@ -220,12 +220,38 @@ private:
     bool load_key(std::string& key, std::string& error);
     ManifestStatus load_manifest(Manifest& manifest, std::string& error);
     bool write_manifest(std::string& error);
+    // Manifest body including a segment that is durable on disk but not yet
+    // published in segments_ (rotate_locked's commit point).
+    std::string manifest_text(const SegmentMeta* pending) const;
+    bool write_manifest(const SegmentMeta* pending, std::string& error);
     bool recover(std::string& error);
 
     bool open_segment(std::string& error);
     bool write_record(std::string_view payload, std::uint64_t observed_ms,
                       std::uint64_t sequence, std::string& error);
     bool rotate_locked(std::string& error);
+    // Rolls a renamed-but-unmanifested segment back to its `.open` name and
+    // reopens the append fd so a later rotate/close can retry it. Returns
+    // false when the rename itself cannot be undone.
+    bool rollback_commit_locked(std::uint64_t id, std::string& error);
+    // Handles a failure after the segment rename. Rolls the file back for a
+    // retry; if that is impossible, counts the whole segment as dropped,
+    // audits events/bytes and removes the file so recovery can never discard
+    // it uncounted. Always returns false with `error` set.
+    bool abort_commit_locked(std::uint64_t id, std::uint64_t events,
+                             std::uint64_t bytes, const std::string& reason,
+                             std::string& error);
+    // Parses and decrypts an in-memory segment. payloads/sequences may be
+    // null when only the record count is needed (orphan accounting).
+    LoadStatus decode_segment(const std::string& data, std::uint64_t segment_id,
+                              std::vector<std::string>* payloads,
+                              std::vector<std::uint64_t>* sequences,
+                              std::uint64_t& events, std::string& error);
+    // Closes the open fd and clears every open-segment counter/DEK.
+    void reset_open_state();
+    // Counts the current open segment as dropped and audits
+    // CACHE_OPEN_TAIL_LOST; used when a tail can never be committed.
+    void account_lost_open_tail(const std::string& reason);
     bool make_room(std::size_t projected_bytes, std::string& error);
     bool delete_segment(SegmentMeta meta, bool delivered, bool count_evicted,
                         std::string& error);

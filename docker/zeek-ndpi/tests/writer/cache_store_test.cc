@@ -312,6 +312,66 @@ TEST_CASE(cache_manifest_corruption_resets_the_directory) {
         store.close();
     }
     test::require(audit.contains("CACHE_DISCARD_ORPHAN"), "orphan discard audit missing");
+    test::require(audit.contains("unknown_segments=1"),
+                  "an undecodable orphan must be counted as unknown");
+    test::require(audit.contains("unknown_bytes=11"),
+                  "an undecodable orphan must report its file size");
+}
+
+TEST_CASE(cache_discard_orphan_reports_decodable_events) {
+    // P2-4: an orphan `.seg` (crash between rename and manifest update) is
+    // still decryptable; its event/byte counts must be audited before the
+    // file is removed instead of only reporting segments=N.
+    test::TempDir dir;
+    test::AuditCapture audit;
+    const cache::CacheConfig config = make_config(dir.path());
+    const std::string manifest_path = cache::CacheStore::manifest_path(config.directory);
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    // Recreate the crash window: keep the durable `.seg` but drop its manifest
+    // entry, as if the process died between rename and manifest update.
+    std::string manifest = read_file(manifest_path);
+    std::string without_segment;
+    std::size_t position = 0;
+    while (position < manifest.size()) {
+        const std::size_t end = manifest.find('\n', position);
+        const std::string line =
+            manifest.substr(position, end == std::string::npos ? std::string::npos
+                                                               : end - position);
+        if (line.rfind("segment ", 0) != 0) {
+            without_segment += line;
+            without_segment += '\n';
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        position = end + 1;
+    }
+    write_file(manifest_path, without_segment);
+
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "reopen failed: " + error);
+        test::require_eq(store.stats().undelivered_events, std::uint64_t{0},
+                         "an unmanifested segment must not be recovered");
+        test::require(segment_files(config.directory).empty(),
+                      "the orphan segment must be removed");
+        store.close();
+    }
+    test::require(audit.contains("CACHE_DISCARD_ORPHAN"), "orphan discard audit missing");
+    test::require(audit.contains("known_events=1"),
+                  "a decodable orphan must report its decoded event count");
+    test::require(audit.contains("known_bytes=232"),
+                  "a decodable orphan must report its file size");
+    test::require(audit.contains("unknown_segments=0"),
+                  "a decodable orphan must not be counted as unknown");
 }
 
 TEST_CASE(cache_reaps_delivered_segments_left_by_a_crash) {
@@ -841,7 +901,11 @@ TEST_CASE(cache_segment_size_mismatch_is_removed_immediately) {
     store.close();
 }
 
-TEST_CASE(cache_close_commits_prefix_when_unavailable) {
+TEST_CASE(cache_close_commits_prefix_after_eviction_failure) {
+    // The store went unavailable because an eviction failed, then the
+    // directory became writable again before close. This is the "commit the
+    // complete prefix even when unavailable" path; the directory still being
+    // unwritable at close is covered by cache_close_accounts_lost_open_tail.
     if (::geteuid() == 0) {
         // Root bypasses directory permissions, so the eviction failure below
         // cannot be produced. The CI unit tests run as a regular user.
@@ -922,6 +986,128 @@ TEST_CASE(cache_close_accounts_lost_open_tail) {
     test::require_eq(store.stats().dropped_new_bytes, std::uint64_t{232},
                      "the lost tail bytes (80-byte header + 152-byte record)");
     test::require(!store.available(), "a closed store must not be available");
+}
+
+TEST_CASE(cache_manifest_failure_after_rename_keeps_segment_retryable) {
+    // P1: the segment rename succeeds but write_manifest() fails (the temp
+    // path is a directory). The segment must not become a deliverable-looking
+    // `.seg` that recovery silently discards; it is rolled back to `.open`,
+    // stays retryable, and close() commits it once the manifest is writable.
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.segment_events = 1;  // commit on the first append
+
+    const std::string open_path = config.directory + "/seg-0000000000000001.open";
+    const std::string final_path = config.directory + "/seg-0000000000000001.seg";
+    const std::string manifest_tmp =
+        cache::CacheStore::manifest_path(config.directory) + ".tmp";
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    test::require(::mkdir(manifest_tmp.c_str(), 0700) == 0,
+                  "cannot block the manifest temp path");
+
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append(make_payload(1), sequence, error),
+                     cache::AppendStatus::kOk,
+                     "the record is written before the commit fails: " + error);
+    test::require_eq(sequence, std::uint64_t{1}, "assigned sequence");
+    test::require(!store.available(), "a manifest failure must stop the cache");
+    test::require(audit.contains("CACHE_UNAVAILABLE"), "CACHE_UNAVAILABLE audit missing");
+    test::require(std::filesystem::exists(open_path),
+                  "the segment must be rolled back to .open for retry");
+    test::require(!std::filesystem::exists(final_path),
+                  "no unmanifested .seg may be left behind");
+    test::require_eq(store.stats().dropped_new_events, std::uint64_t{0},
+                     "a retryable segment must not be counted as dropped");
+    test::require_eq(store.stats().dropped_new_bytes, std::uint64_t{0},
+                     "no dropped bytes while the segment is retryable");
+    test::require(!audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "nothing is lost while the segment is retryable");
+
+    // Unblock the manifest and let close() retry the commit of the prefix.
+    test::require(::rmdir(manifest_tmp.c_str()) == 0,
+                  "cannot unblock the manifest temp path");
+    store.close();
+    test::require(audit.contains("CACHE_CLOSE_COMMITTED"),
+                  "close must commit the rolled-back segment");
+    test::require(!audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "the retried segment must not be reported lost");
+    test::require_eq(store.stats().dropped_new_events, std::uint64_t{0},
+                     "the retried segment must survive");
+    test::require_eq(store.stats().undelivered_events, std::uint64_t{1},
+                     "the close-committed event must be persisted");
+
+    // A restart sees an ordinary committed segment: the event is deliverable
+    // and recover() must not orphan-discard it.
+    cache::CacheStore reopened(config, audit_to(audit));
+    test::require(reopened.open(error), "reopen failed: " + error);
+    test::require_eq(reopened.stats().undelivered_events, std::uint64_t{1},
+                     "the retried event must be recoverable");
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(reopened.load_next_undelivered(segment_id, payloads, sequences, error),
+                     cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(payloads.size(), std::size_t{1}, "payload count");
+    test::require_eq(payloads[0], make_payload(1), "the retried payload must survive");
+    test::require(!audit.contains("CACHE_DISCARD_ORPHAN"),
+                  "the retried segment must not be treated as an orphan");
+    reopened.close();
+}
+
+TEST_CASE(cache_open_retry_after_append_failure_rebuilds_open_state) {
+    // P2-1: an append failure leaves a live open-segment fd behind. Retrying
+    // open() on the same object must reset that state (recover discards the
+    // .open tail), otherwise appends write into the unlinked inode.
+    if (::geteuid() == 0) {
+        // Root bypasses directory permissions, so the eviction failure below
+        // cannot be produced.
+        return;
+    }
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 1024;
+    config.segment_events = 1000;
+    config.segment_bytes = 1000000;
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    append_ok(store, make_payload(1), 1);
+    append_ok(store, make_payload(2), 2);
+    append_ok(store, make_payload(3), 3);
+    test::require(store.commit_open(error), "commit failed: " + error);
+    append_ok(store, make_payload(4), 4);
+    append_ok(store, make_payload(5), 5);
+    test::require(::chmod(config.directory.c_str(), 0500) == 0,
+                  "cannot make the cache directory read-only");
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append(make_payload(6), sequence, error),
+                     cache::AppendStatus::kUnavailable,
+                     "a failed eviction must stop the cache");
+    test::require(!store.available(), "store must be unavailable after the eviction error");
+    // The failed append left the open segment's fd alive; the same-object
+    // retry must drop it and rebuild the view from the manifest.
+    test::require(store.open(error), "same-object open retry failed: " + error);
+    test::require(store.available(), "the retry must make the store available");
+    test::require(audit.contains("CACHE_DISCARD_OPEN"),
+                  "the crash-style open tail must be discarded on rebuild");
+    // The rebuilt store appends to a live segment again (the stale fd used to
+    // point at the unlinked .open inode).
+    append_ok(store, make_payload(7), 4);
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(store.load_next_undelivered(segment_id, payloads, sequences, error),
+                     cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(payloads.size(), std::size_t{3},
+                     "the committed segment must survive the retry");
+    test::require_eq(payloads[0], make_payload(1), "oldest committed payload");
+    store.close();
 }
 
 }  // namespace

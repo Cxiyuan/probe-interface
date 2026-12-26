@@ -201,13 +201,20 @@ WP0 需给出：
   `seq`）；manifest 记录 `first_sequence`/`last_sequence`、事件数、字节数、`oldest/newest_observed_ms`、
   `key_id` 与整段 SHA-256。无 `event_id`（writer/缓存都不生成，connector 逐帧生成）。
 - 提交：`fsync(open)` → `close` → 计算 SHA-256 → `rename(.open → .seg)` → fsync 目录 →
-  写 manifest（tmp 0600 + fsync + rename + fsync 目录）。**manifest 才是提交点**：写入成功前
-  不把该段发布进内存可投递状态（`segments_`/`undelivered_*`），也不清空 `open_*`/`open_dek_`。
-  manifest 写失败（含 rename 后的目录 fsync 失败）时把 `.seg` rename 回 `.open` 并重新打开
-  append fd，段保持可重试（close/下次 rotate 再提交），事件不计 dropped；**只有回退 rename
-  也失败**时才把整段 events/bytes 一次性计入 `dropped_new_events/bytes`、审计
-  `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/原因，尽力 unlink 文件），绝不留下未入 manifest、
-  下次恢复会被无计数丢弃的 `.seg`。段要么可投递、要么计入 dropped，二者只取其一。
+  写 manifest（tmp 0600 + fsync + rename + fsync 目录）。**manifest 的 `rename(tmp → manifest)`
+  成功才是提交点**：rename 成功前不把该段发布进内存可投递状态（`segments_`/`undelivered_*`），
+  也不清空 `open_*`/`open_dek_`。
+  - manifest 在 rename **之前**失败（open/write/fsync/close/rename 失败）：把 `.seg` rename 回
+    `.open` 并重新打开 append fd，段保持可重试（close/下次 rotate 再提交），事件不计 dropped；
+    **只有回退 rename 也失败**时才把整段 events/bytes 一次性计入 `dropped_new_events/bytes`、
+    审计 `CACHE_OPEN_TAIL_LOST`（segment/events/bytes/原因，尽力 unlink 文件），绝不留下未入
+    manifest、下次恢复会被无计数丢弃的 `.seg`。段要么可投递、要么计入 dropped，二者只取其一。
+  - manifest rename **已成功**、仅其后的目录 fsync 失败：rename 已对所有读者可见，按已提交处理
+    （发布内存段、保持 available、绝不回退 `.open`），审计 `CACHE_MANIFEST_DIR_FSYNC_FAILED`
+    （segment/events/bytes/error）。最坏崩溃后果是 manifest 目录项未持久化（旧 manifest 保留）→
+    恢复时 `.seg` 成孤儿，按恢复规则审计解码出的 events/bytes 后删除；绝不会出现 manifest 指向
+    `.open` 的矛盾状态。`mark_delivered`/`delete_segment`/`recover` 重写 manifest 遇到该 warning
+    同样审计，不静默。
   崩溃只可能留下：`.open`（丢弃）、已 rename 但未入 manifest 的 `.seg`（孤儿，删除前审计解码出的
   events/bytes）、旧 manifest（tmp 被清理）。
 - 恢复：只信任 manifest 中“文件存在且大小精确匹配”的段；`.open` 删除并审计
@@ -352,6 +359,8 @@ WP0 需给出：
   `CACHE_SEGMENT_SIZE_MISMATCH`（expected/actual，立即删除）、`CACHE_OPEN_TRUNCATE_FAILED`、
   `CACHE_CLOSE_COMMITTED`、`CACHE_OPEN_TAIL_LOST`（events/bytes/reason；既覆盖 close 时不可提交
   的 open 尾部，也覆盖 manifest 写失败且 `.seg → .open` 回退失败时的整段丢弃）、
+  `CACHE_MANIFEST_DIR_FSYNC_FAILED`（manifest rename 已成功、仅目录 fsync 失败；段按 committed
+  处理，不回退；rotate/deliver/delete/recover 重写各处均审计）、
   `CACHE_STATVFS_FAILED`（1/1024 限频）。
 - `stats`/`final`/`CLASSIFIED_B` 行内含 cache 字节/事件/最旧 `observed_at`/淘汰/丢弃/排空计数。
 - **未实现**：健康接口/指标端点（BFF 可用的 `cache_unavailable` 字段）。当前只能从审计日志解释，
@@ -382,7 +391,7 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 | F4 | 是 | `client_c_state_never_writes_the_cache`；e2e C 窗口 sink 不变、无新段、无 `CACHE_STORED`/`CACHE_DRAIN_*` |
 | F5 | 否（connector 侧 3 次/30s 自动拉起） | 不在本切片；e2e 只验证状态文件恢复 A 后 writer 继续 |
 | F6 | 是 | `cache_evicts_oldest_undelivered_under_pressure`、`cache_eviction_deletes_delivered_segments_before_undelivered`、`cache_never_deletes_the_open_segment_and_drops_new` |
-| F7 | 部分（ENOSPC 注入未做） | 密钥/相对路径/淘汰失败 → unavailable；`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_manifest_failure_after_rename_keeps_segment_retryable`（rename 成功后 manifest 写失败 → 回退 `.open` 重试，close 提交）、`cache_open_retry_after_append_failure_rebuilds_open_state`、`cache_close_commits_prefix_after_eviction_failure`、`cache_close_accounts_lost_open_tail`（只读目录）；系统调用级 ENOSPC 注入未做 |
+| F7 | 部分（ENOSPC 注入未做） | 密钥/相对路径/淘汰失败 → unavailable；`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_manifest_failure_after_rename_keeps_segment_retryable`（manifest 在 rename 前失败 → 回退 `.open` 重试，close 提交）、`cache_manifest_dir_fsync_failure_keeps_segment_committed`（manifest rename 成功后目录 fsync 失败 → 段保持 committed、审计、重启可恢复）、`cache_manifest_dir_fsync_warning_is_audited_on_deliver_and_evict`、`cache_manifest_dir_fsync_warning_is_audited_on_recover_rewrite`、`cache_open_retry_after_append_failure_rebuilds_open_state`、`cache_close_commits_prefix_after_eviction_failure`、`cache_close_accounts_lost_open_tail`（只读目录）；系统调用级 ENOSPC 注入未做 |
 | F8 | 是 | `cache_discards_open_segment_on_crash`、`cache_manifest_corruption_resets_the_directory`、`cache_manifest_io_error_fails_closed`、`cache_segment_stat_error_fails_closed`、`cache_segment_size_mismatch_is_removed_immediately`、`cache_discard_orphan_reports_decodable_events`（孤儿按解码 events/bytes 审计）、`cache_append_commit_recover_and_deliver`、`cache_reaps_delivered_segments_left_by_a_crash` |
 | F9 | 否（同盘 spool 挤占） | 依赖 spool/watermark，未实现 |
 | F10 | 部分 | e2e C：connector 先置 C 再回 `KAFKA_UNAVAILABLE`，writer 不写缓存；单测 `client_fresh_control_c_suppresses_cache_until_it_clears`、`client_stale_control_c_does_not_suppress_cache`、`client_fresh_control_c_stops_the_cache_between_batches`（排空中途复查）；连接正常时仍只认数据面 C（§11.4 差异 1） |
@@ -402,9 +411,11 @@ CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`
 6. Kafka TLS/SASL/ACL/retention（connector 侧；e2e 目前仍是 mock Kafka 明文）。
 7. F5 自动恢复阈值（3 次/30s）与 F12 控制面降级直写判定。
 8. 只读目录/ENOSPC 故障注入（F7 完整化）：已补只读目录下的 close 前缀提交、open 尾部丢失计数、
-   manifest/段文件 I/O fail-closed、rename 成功后 manifest 写失败的回退与整段丢失计数用例；
-   ENOSPC 注入仍未做。进程内 reopen 已改为先 close 旧 store（不再丢弃 open 尾部）；同对象
-   `open()` 重试会重置 open 状态（硬崩溃丢弃 `.open` 仍按 §11.2 设计）。rename 与 manifest
-   写入之间的硬崩溃窗口仍只做审计（孤儿解码 events/bytes），不计入 `dropped_new`。
+   manifest/段文件 I/O fail-closed、manifest rename 前写失败的回退与整段丢失计数、manifest
+   rename 后目录 fsync 失败的 warning 审计与重启恢复用例；ENOSPC 注入仍未做。进程内 reopen
+   已改为先 close 旧 store（不再丢弃 open 尾部）；同对象 `open()` 重试会重置 open 状态（硬崩溃
+   丢弃 `.open` 仍按 §11.2 设计）。rename 与 manifest 写入之间的硬崩溃窗口仍只做审计（孤儿
+   解码 events/bytes），不计入 `dropped_new`；manifest rename 成功但目录项未持久化的崩溃窗口
+   同样只表现为孤儿审计（不会出现 manifest 指向 `.open`）。
 9. 控制状态文件的 `pid`/`boot_id`/`epoch` 校验（§11.4 残余风险）：当前只校验 `state` 字段与
    mtime 新鲜度。

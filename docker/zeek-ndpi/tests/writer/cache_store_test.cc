@@ -1110,4 +1110,133 @@ TEST_CASE(cache_open_retry_after_append_failure_rebuilds_open_state) {
     store.close();
 }
 
+TEST_CASE(cache_manifest_dir_fsync_failure_keeps_segment_committed) {
+    // P1 (round 3): the manifest rename already succeeded and only the
+    // following directory fsync failed. The rename is the commit point: the
+    // segment must stay committed (never rolled back to .open), be audited,
+    // keep the store available, and survive a restart through the manifest.
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.segment_events = 1;  // commit on the first append
+    config.manifest_dir_fsync = [](const std::string&) { return false; };
+
+    const std::string committed_path = config.directory + "/seg-0000000000000001.seg";
+    const std::string open_path = config.directory + "/seg-0000000000000001.open";
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    std::uint64_t sequence = 0;
+    test::require_eq(store.append(make_payload(1), sequence, error),
+                     cache::AppendStatus::kOk, "append failed: " + error);
+    test::require_eq(sequence, std::uint64_t{1}, "assigned sequence");
+    test::require(store.available(),
+                  "a manifest dir-fsync warning must keep the store available");
+    test::require_eq(store.stats().undelivered_segments, std::uint64_t{1},
+                     "the segment must be published after the manifest rename");
+    test::require_eq(store.stats().undelivered_events, std::uint64_t{1},
+                     "the committed event must stay deliverable");
+    test::require_eq(store.stats().dropped_new_events, std::uint64_t{0},
+                     "a committed segment must not be counted as dropped");
+    test::require_eq(store.stats().dropped_new_bytes, std::uint64_t{0},
+                     "no dropped bytes for a committed segment");
+    test::require(audit.contains("CACHE_MANIFEST_DIR_FSYNC_FAILED segment=1 events=1 bytes=232"),
+                  "the dir-fsync warning must be audited with segment events/bytes");
+    test::require(std::filesystem::exists(committed_path),
+                  "the segment must stay committed as .seg");
+    test::require(!std::filesystem::exists(open_path),
+                  "the segment must not be rolled back to .open");
+    test::require(!audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "nothing is lost when only the manifest dir fsync failed");
+    store.close();
+
+    // Restart: the manifest names the segment and the file is a normal .seg.
+    cache::CacheConfig restarted = config;
+    restarted.manifest_dir_fsync = {};
+    cache::CacheStore reopened(restarted, audit_to(audit));
+    test::require(reopened.open(error), "reopen failed: " + error);
+    test::require_eq(reopened.stats().undelivered_events, std::uint64_t{1},
+                     "the committed event must be recovered from the manifest");
+    std::uint64_t segment_id = 0;
+    std::vector<std::string> payloads;
+    std::vector<std::uint64_t> sequences;
+    test::require_eq(reopened.load_next_undelivered(segment_id, payloads, sequences, error),
+                     cache::LoadStatus::kLoaded, "load failed: " + error);
+    test::require_eq(segment_id, std::uint64_t{1}, "segment id");
+    test::require_eq(payloads.size(), std::size_t{1}, "payload count");
+    test::require_eq(payloads[0], make_payload(1), "payload must survive the restart");
+    test::require(!audit.contains("CACHE_SEGMENT_MISSING"),
+                  "the committed segment must not be reported missing");
+    test::require(!audit.contains("CACHE_DISCARD_OPEN"),
+                  "no .open may be discarded for the committed segment");
+    test::require(!audit.contains("CACHE_OPEN_TAIL_LOST"),
+                  "the event must not be reported lost");
+    reopened.close();
+}
+
+TEST_CASE(cache_manifest_dir_fsync_warning_is_audited_on_deliver_and_evict) {
+    // The same rename-succeeded/fsync-failed warning can occur when
+    // mark_delivered() or an eviction (delete_segment) rewrites the manifest.
+    // Both must audit it instead of staying silent.
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    config.max_bytes = 500;      // two 232-byte segments fit, three do not
+    config.segment_events = 1;   // rotate after every append
+    config.manifest_dir_fsync = [](const std::string&) { return false; };
+
+    cache::CacheStore store(config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "open failed: " + error);
+    append_ok(store, make_payload(1), 1);  // segment 1 committed (warning)
+    append_ok(store, make_payload(2), 2);  // segment 2 committed (warning)
+    test::require(store.mark_delivered(1, error), "deliver failed: " + error);
+    test::require(audit.contains("CACHE_MANIFEST_DIR_FSYNC_FAILED"),
+                  "the dir-fsync warning must be audited");
+    test::require(audit.contains("state=delivered"),
+                  "mark_delivered must audit the dir-fsync warning");
+    test::require(audit.contains("state=cleanup"),
+                  "the delivered cleanup rewrite must audit the dir-fsync warning");
+    append_ok(store, make_payload(3), 3);  // segment 2 + 3 = 464 bytes, fits
+    append_ok(store, make_payload(4), 4);  // needs the eviction of segment 2
+    test::require(audit.contains("state=deleted"),
+                  "delete_segment must audit the dir-fsync warning");
+    test::require_eq(store.stats().evicted_undelivered_segments, std::uint64_t{1},
+                     "one undelivered segment must be evicted");
+    test::require_eq(store.stats().delivered_events, std::uint64_t{1},
+                     "the delivered event count");
+    store.close();
+}
+
+TEST_CASE(cache_manifest_dir_fsync_warning_is_audited_on_recover_rewrite) {
+    // recover() rewrites the manifest when it drops entries whose file is
+    // missing; a dir-fsync failure there must be audited as well.
+    test::TempDir dir;
+    test::AuditCapture audit;
+    cache::CacheConfig config = make_config(dir.path());
+    {
+        cache::CacheStore store(config, audit_to(audit));
+        std::string error;
+        test::require(store.open(error), "open failed: " + error);
+        append_ok(store, make_payload(1), 1);
+        test::require(store.commit_open(error), "commit failed: " + error);
+        store.close();
+    }
+    const std::string segment = config.directory + "/seg-0000000000000001.seg";
+    test::require(std::filesystem::remove(segment), "cannot remove the segment");
+    cache::CacheConfig recovery_config = config;
+    recovery_config.manifest_dir_fsync = [](const std::string&) { return false; };
+    cache::CacheStore store(recovery_config, audit_to(audit));
+    std::string error;
+    test::require(store.open(error), "reopen failed: " + error);
+    test::require_eq(store.stats().undelivered_events, std::uint64_t{0},
+                     "the missing segment must be dropped");
+    test::require(audit.contains("CACHE_SEGMENT_MISSING"),
+                  "the missing segment must still be audited");
+    test::require(audit.contains("state=recover"),
+                  "the recovery manifest rewrite must audit the dir-fsync warning");
+    store.close();
+}
+
 }  // namespace

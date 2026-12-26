@@ -698,11 +698,12 @@ std::string CacheStore::manifest_text(const SegmentMeta* pending) const {
     return text;
 }
 
-bool CacheStore::write_manifest(std::string& error) {
+CacheStore::ManifestWriteStatus CacheStore::write_manifest(std::string& error) {
     return write_manifest(nullptr, error);
 }
 
-bool CacheStore::write_manifest(const SegmentMeta* pending, std::string& error) {
+CacheStore::ManifestWriteStatus CacheStore::write_manifest(const SegmentMeta* pending,
+                                                           std::string& error) {
     const std::string text = manifest_text(pending);
 
     const std::string path = manifest_path(config_.directory);
@@ -711,7 +712,7 @@ bool CacheStore::write_manifest(const SegmentMeta* pending, std::string& error) 
                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         error = "cannot open manifest temp file: " + std::string(std::strerror(errno));
-        return false;
+        return ManifestWriteStatus::kFailed;
     }
     (void)::fchmod(fd, 0600);
     bool ok = write_all(fd, text.data(), text.size());
@@ -728,18 +729,24 @@ bool CacheStore::write_manifest(const SegmentMeta* pending, std::string& error) 
             error = "cannot write manifest: " + std::string(std::strerror(errno));
         }
         (void)::unlink(temp_path.c_str());
-        return false;
+        return ManifestWriteStatus::kFailed;
     }
     if (::rename(temp_path.c_str(), path.c_str()) != 0) {
         error = "cannot rename manifest: " + std::string(std::strerror(errno));
         (void)::unlink(temp_path.c_str());
-        return false;
+        return ManifestWriteStatus::kFailed;
     }
-    if (!fsync_directory(config_.directory)) {
-        error = "cannot fsync cache directory";
-        return false;
+    // From here on the rename is already visible to every reader: the new
+    // manifest is authoritative even if the directory fsync fails. Report
+    // that as a durability warning, never as a failed commit.
+    const bool synced = config_.manifest_dir_fsync
+                            ? config_.manifest_dir_fsync(config_.directory)
+                            : fsync_directory(config_.directory);
+    if (!synced) {
+        error = "cannot fsync cache directory after manifest rename";
+        return ManifestWriteStatus::kDirFsyncFailed;
     }
-    return true;
+    return ManifestWriteStatus::kOk;
 }
 
 bool CacheStore::recover(std::string& error) {
@@ -948,7 +955,13 @@ bool CacheStore::recover(std::string& error) {
     // entries). Failure is not fatal: the next commit rewrites the manifest.
     if (exists && missing_files > 0) {
         std::string write_error;
-        (void)write_manifest(write_error);
+        const ManifestWriteStatus write_status = write_manifest(write_error);
+        if (write_status == ManifestWriteStatus::kFailed) {
+            audit("CACHE_MANIFEST_WRITE_FAILED", write_error);
+        } else if (write_status == ManifestWriteStatus::kDirFsyncFailed) {
+            audit("CACHE_MANIFEST_DIR_FSYNC_FAILED",
+                  "state=recover error=" + write_error);
+        }
     }
     return true;
 }
@@ -1219,8 +1232,22 @@ bool CacheStore::rotate_locked(std::string& error) {
                                    error);
     }
     std::string manifest_error;
-    if (!write_manifest(&meta, manifest_error)) {
+    const ManifestWriteStatus manifest_status = write_manifest(&meta, manifest_error);
+    if (manifest_status == ManifestWriteStatus::kFailed) {
         return abort_commit_locked(id, events, bytes, manifest_error, error);
+    }
+    if (manifest_status == ManifestWriteStatus::kDirFsyncFailed) {
+        // The rename is already visible, so the segment is committed. Only the
+        // manifest directory entry's crash durability is in doubt: rolling the
+        // `.seg` back to `.open` would leave the on-disk manifest pointing at a
+        // non-deliverable file. Keep the segment, record the warning, and let
+        // the worst crash case leave the `.seg` as an orphan that recovery
+        // audits with its decoded events/bytes.
+        audit("CACHE_MANIFEST_DIR_FSYNC_FAILED",
+              "segment=" + std::to_string(id) +
+                  " events=" + std::to_string(events) +
+                  " bytes=" + std::to_string(bytes) +
+                  " error=" + manifest_error);
     }
 
     // The manifest names the segment: it is committed. Publish it in memory.
@@ -1416,10 +1443,17 @@ bool CacheStore::delete_segment(SegmentMeta meta, bool delivered, bool count_evi
     }
     publish_stats();
     std::string manifest_error;
-    if (!write_manifest(manifest_error)) {
+    const ManifestWriteStatus manifest_status = write_manifest(manifest_error);
+    if (manifest_status == ManifestWriteStatus::kFailed) {
         // The file is gone; a stale manifest entry is benign because recovery
         // drops entries whose file is missing. Keep going.
         audit("CACHE_MANIFEST_WRITE_FAILED", manifest_error);
+    } else if (manifest_status == ManifestWriteStatus::kDirFsyncFailed) {
+        audit("CACHE_MANIFEST_DIR_FSYNC_FAILED",
+              "segment=" + std::to_string(meta.id) +
+                  " events=" + std::to_string(meta.events) +
+                  " bytes=" + std::to_string(meta.file_bytes) +
+                  " state=deleted error=" + manifest_error);
     }
     return true;
 }
@@ -1718,10 +1752,20 @@ bool CacheStore::mark_delivered(std::uint64_t segment_id, std::string& error) {
         meta.delivered = true;
         segments_[segment_id] = meta;
         std::string manifest_error;
-        if (!write_manifest(manifest_error)) {
+        const ManifestWriteStatus manifest_status = write_manifest(manifest_error);
+        if (manifest_status == ManifestWriteStatus::kFailed) {
             segments_[segment_id] = it->second;
             error = manifest_error;
             return false;
+        }
+        if (manifest_status == ManifestWriteStatus::kDirFsyncFailed) {
+            // The renamed manifest already says delivered; only its crash
+            // durability is in doubt. Keep the new state and audit.
+            audit("CACHE_MANIFEST_DIR_FSYNC_FAILED",
+                  "segment=" + std::to_string(segment_id) +
+                      " events=" + std::to_string(meta.events) +
+                      " bytes=" + std::to_string(meta.file_bytes) +
+                      " state=delivered error=" + manifest_error);
         }
     }
     const std::string path = segment_path(segment_id, false);
@@ -1743,8 +1787,15 @@ bool CacheStore::mark_delivered(std::uint64_t segment_id, std::string& error) {
     stat_delivered_events_ += events;
     publish_stats();
     std::string manifest_error;
-    if (!write_manifest(manifest_error)) {
+    const ManifestWriteStatus cleanup_status = write_manifest(manifest_error);
+    if (cleanup_status == ManifestWriteStatus::kFailed) {
         audit("CACHE_MANIFEST_WRITE_FAILED", manifest_error);
+    } else if (cleanup_status == ManifestWriteStatus::kDirFsyncFailed) {
+        audit("CACHE_MANIFEST_DIR_FSYNC_FAILED",
+              "segment=" + std::to_string(segment_id) +
+                  " events=" + std::to_string(events) +
+                  " bytes=" + std::to_string(bytes) +
+                  " state=cleanup error=" + manifest_error);
     }
     audit("CACHE_SEGMENT_DELIVERED",
           "segment=" + std::to_string(segment_id) + " events=" + std::to_string(events) +

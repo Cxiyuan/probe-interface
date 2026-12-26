@@ -79,6 +79,12 @@ struct CacheConfig {
     // Keep at least this much free space on the cache filesystem. 0 disables
     // the statvfs check (tests).
     std::size_t min_free_bytes = 64U * 1024U * 1024U;
+
+    // Test seam: overrides the directory fsync that follows a successful
+    // manifest rename. Returning false simulates "rename is visible, fsync
+    // failed" without permission tricks. Production leaves this empty (the
+    // script config never sets it); the store then calls fsync_directory().
+    std::function<bool(const std::string& directory)> manifest_dir_fsync;
 };
 
 struct CacheStats {
@@ -217,13 +223,26 @@ private:
         kIoError,
     };
 
+    // Manifest write outcome. kFailed means the rename did not happen: the
+    // old manifest is still authoritative and rotate_locked() may roll the
+    // segment back to `.open`. kDirFsyncFailed means the rename already
+    // succeeded (the new manifest is what readers see) and only its directory
+    // entry durability is in doubt; callers must treat the new state as
+    // committed and audit CACHE_MANIFEST_DIR_FSYNC_FAILED instead of rolling
+    // back (rolling back would leave the manifest pointing at an `.open`).
+    enum class ManifestWriteStatus {
+        kOk,
+        kFailed,
+        kDirFsyncFailed,
+    };
+
     bool load_key(std::string& key, std::string& error);
     ManifestStatus load_manifest(Manifest& manifest, std::string& error);
-    bool write_manifest(std::string& error);
+    ManifestWriteStatus write_manifest(std::string& error);
     // Manifest body including a segment that is durable on disk but not yet
     // published in segments_ (rotate_locked's commit point).
     std::string manifest_text(const SegmentMeta* pending) const;
-    bool write_manifest(const SegmentMeta* pending, std::string& error);
+    ManifestWriteStatus write_manifest(const SegmentMeta* pending, std::string& error);
     bool recover(std::string& error);
 
     bool open_segment(std::string& error);

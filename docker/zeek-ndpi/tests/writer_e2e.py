@@ -627,7 +627,7 @@ def check_cert_ssl_record(records, manifest):
           f"certificate flow version is {view.get('version')!r}, expected "
           f"{manifest['tls_version']!r}; ssl raw: {json.dumps(view)}")
     check(view.get("established") is True,
-          f"certificate flow never reached TLS established; "
+          "certificate flow never reached TLS established; "
           f"ssl raw: {json.dumps(view)}")
     log(f"cert ssl raw ({view_name}): {json.dumps(view, sort_keys=True)}")
 
@@ -644,7 +644,7 @@ def check_cert_ssl_record(records, manifest):
           f"ssl raw is missing 'cert_chain_fps'; ssl raw: {json.dumps(view)}")
     fingerprints = view["cert_chain_fps"]
     check(isinstance(fingerprints, list) and fingerprints,
-          f"cert_chain_fps must be a non-empty array; "
+          "cert_chain_fps must be a non-empty array; "
           f"ssl raw: {json.dumps(view)}")
     check(all(isinstance(fp, str) and SHA256_HEX.match(fp)
               for fp in fingerprints),

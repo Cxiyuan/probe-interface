@@ -38,6 +38,18 @@
       "expect": ["schema.const"]
     },
     {
+      "name": "event-version-pre-bump",
+      "base": "conn",
+      "set": {"event_version": "1.0.0"},
+      "expect": ["schema.const"]
+    },
+    {
+      "name": "http-url-without-scheme",
+      "base": "http",
+      "remove": ["payload.http_request.url.scheme"],
+      "expect": ["schema.required"]
+    },
+    {
       "name": "activity-id-nonzero",
       "base": "conn",
       "set": {"payload.activity_id": 1},

@@ -39,6 +39,13 @@ def test_schema_is_valid_draft_2020_12(contract):
     Draft202012Validator.check_schema(contract.schema)
 
 
+def test_schema_event_version_matches_contract(contract):
+    assert (
+        contract.schema["properties"]["event_version"]["const"]
+        == contract.event_version
+    )
+
+
 def test_every_event_type_has_a_payload_conditional(contract):
     event_types = {item for item, _ in _event_type_conditionals(contract.schema)}
     assert event_types == CORE_PINS
@@ -74,6 +81,7 @@ def test_golden_event_fixtures_are_valid(fixtures_dir: Path, contract):
         )
         assert result.ok, f"{path.name}: {result.as_dict()}"
         assert is_ulid(event["event_id"]), path.name
+        assert event["event_version"] == contract.event_version, path.name
         covered.add(event["event_type"])
         if path.name != "fallback-raw.json":
             assert event["payload"] is not None, path.name

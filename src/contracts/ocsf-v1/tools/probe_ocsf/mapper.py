@@ -62,6 +62,8 @@ _RCODE_NAMES = {
 }
 
 _MISSING = object()
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 class MappingError(ValueError):
@@ -368,20 +370,52 @@ def _map_http(
     method = _take_clean(record, "method", consumed)
     host = _take_clean(record, "host", consumed)
     uri = _take_clean(record, "uri", consumed)
+    version = _take_clean(record, "version", consumed)
+    username = _take_clean(record, "username", consumed)
     user_agent = _take_clean(record, "user_agent", consumed)
     referrer = _take_clean(record, "referrer", consumed)
     headers = _take(record, "headers", consumed)
+    extra_headers = _take(record, "http_headers", consumed)
     request_body_len = _take_count(record, "request_body_len", consumed)
     response_body_len = _take_count(record, "response_body_len", consumed)
     response_body_len_legacy = _take_count(record, "resp_body_len", consumed)
     status_code = _take_int_like(record, "status_code", consumed)
+    status_msg = _take_clean(record, "status_msg", consumed)
+    status_alias_raw = _take(record, "status", consumed)
+    status_alias = _clean_str(status_alias_raw)
+    if status_alias_raw is not None and status_alias is None:
+        # A non-string ``status`` cannot become the OCSF reason phrase.
+        consumed.discard("status")
+    content_type = _take_clean(record, "content_type", consumed)
     mime_types = _take(record, "resp_mime_types", consumed)
+    orig_fuids = _take_str_list(record, "orig_fuids", consumed)
+    resp_fuids = _take_str_list(record, "resp_fuids", consumed)
     request_body = _take_clean(record, "request_body", consumed)
     response_body = _take_clean(record, "response_body", consumed)
 
-    url_string = _http_url(host, uri)
-    if not method or not url_string:
+    url, url_audit = _normalize_http_url(host, uri)
+    for path in url_audit:
+        # The URL could not be normalized losslessly; keep the raw source
+        # field auditable under ``unmapped`` while still emitting the
+        # conservative (undecoded / absolute-URI) view.
+        consumed.discard(path)
+    if not method or url is None:
         raise MappingError("http record lacks method/url")
+
+    status_reason = status_msg or status_alias
+    if status_alias is not None and status_msg is not None and status_alias != status_msg:
+        # Zeek's ``status_msg`` wins; the differing alias stays auditable.
+        consumed.discard("status")
+
+    request_headers: list[dict[str, Any]] | None = None
+    if headers is not None:
+        request_headers = _http_headers(headers)
+        if extra_headers is not None:
+            # The legacy ``headers`` object wins; keep the second copy
+            # auditable rather than silently dropping it.
+            consumed.discard("http_headers")
+    elif extra_headers is not None:
+        request_headers = _http_headers(extra_headers)
 
     payload = _common_payload(contract, pin, observed_ms)
     payload["src_endpoint"] = src
@@ -389,18 +423,18 @@ def _map_http(
     payload["connection_info"] = {"protocol_num": protocol_num}
     request: dict[str, Any] = {
         "http_method": method,
-        "url": {"url_string": url_string},
+        "url": url,
     }
-    if host:
-        request["url"]["hostname"] = host
+    if version:
+        request["version"] = version
     if user_agent:
         request["user_agent"] = user_agent
     if referrer:
         request["referrer"] = referrer
     if request_body_len is not None:
         request["body_length"] = request_body_len
-    if headers is not None:
-        request["http_headers"] = _http_headers(headers)
+    if request_headers is not None:
+        request["http_headers"] = request_headers
     payload["http_request"] = request
 
     if status_code is not None and 100 <= status_code <= 599:
@@ -412,15 +446,23 @@ def _map_http(
                 consumed.discard("resp_body_len")
         elif response_body_len_legacy is not None:
             response["length"] = response_body_len_legacy
+        if status_reason:
+            response["status"] = status_reason
+        if content_type:
+            response["content_type"] = content_type
         payload["http_response"] = response
     else:
         # No usable OCSF status code: neither the code (when out of range) nor
-        # the body lengths may disappear; leave them verbatim in ``unmapped``.
+        # the response-only fields may disappear; leave them verbatim in
+        # ``unmapped``.
         consumed.discard("status_code")
         if response_body_len is not None:
             consumed.discard("response_body_len")
         if response_body_len_legacy is not None:
             consumed.discard("resp_body_len")
+        _keep_in_unmapped(record, "status_msg", consumed)
+        _keep_in_unmapped(record, "status", consumed)
+        _keep_in_unmapped(record, "content_type", consumed)
 
     probe: dict[str, Any] = {}
     mime_type = _first_mime_type(mime_types)
@@ -429,6 +471,12 @@ def _map_http(
     elif mime_types is not None:
         # Empty or unusable MIME values are preserved verbatim for audit.
         consumed.discard("resp_mime_types")
+    if username:
+        probe["username"] = username
+    if orig_fuids is not None:
+        probe["orig_fuids"] = orig_fuids
+    if resp_fuids is not None:
+        probe["resp_fuids"] = resp_fuids
     if request_body:
         probe["request_body"] = request_body
     if response_body:
@@ -451,10 +499,13 @@ def _map_ssl(
     server_name = _take_clean(record, "server_name", consumed)
     version = _take_clean(record, "version", consumed)
     cipher = _take_clean(record, "cipher", consumed)
+    curve = _take_clean(record, "curve", consumed)
+    resumed = _take_bool(record, "resumed", consumed)
+    established = _take_bool(record, "established", consumed)
+    next_protocol = _take_clean(record, "next_protocol", consumed)
+    cert_chain_fps = _take_str_list(record, "cert_chain_fps", consumed)
     subject = _take_clean(record, "subject", consumed)
     issuer = _take_clean(record, "issuer", consumed)
-    ja3 = _take_clean(record, "ja3", consumed)
-    ja3s = _take_clean(record, "ja3s", consumed)
     validation_status = _take_clean(record, "validation_status", consumed)
     if not version:
         raise MappingError("ssl record lacks the OCSF-required tls version")
@@ -471,10 +522,6 @@ def _map_ssl(
         tls["version"] = version
     if cipher:
         tls["cipher"] = cipher
-    if ja3:
-        tls["ja3_hash"] = ja3
-    if ja3s:
-        tls["ja3s_hash"] = ja3s
     certificate: dict[str, Any] = {}
     if subject:
         certificate["subject"] = subject
@@ -484,8 +531,26 @@ def _map_ssl(
         tls["certificate"] = certificate
     if tls:
         payload["tls"] = tls
+
+    # OCSF 1.10.0 has no position for these raw TLS parameters. Zeek's
+    # ``ja3``/``ja3s`` have no source in the pinned 9.0.2 default logs, so the
+    # reference mapper deliberately does not fabricate ``tls.ja3_hash``.
+    probe_tls: dict[str, Any] = {}
     if validation_status:
-        _put_probe(payload, "tls", {"validation_status": validation_status})
+        probe_tls["validation_status"] = validation_status
+    if curve:
+        probe_tls["curve"] = curve
+    if resumed is not None:
+        probe_tls["resumed"] = resumed
+    if established is not None:
+        probe_tls["established"] = established
+    if next_protocol:
+        probe_tls["next_protocol"] = next_protocol
+    if cert_chain_fps is not None:
+        # Zeek logs SHA-256 fingerprints in this vector; the extension field
+        # name states the algorithm explicitly.
+        probe_tls["cert_chain_fps_sha256"] = cert_chain_fps
+    _put_probe(payload, "tls", probe_tls)
     return payload
 
 
@@ -704,6 +769,57 @@ def _take_int_like(
     return parsed
 
 
+def _take_bool(
+    record: Mapping[str, Any], path: str, consumed: set[str]
+) -> bool | None:
+    value = _take(record, path, consumed)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    consumed.discard(path)
+    return None
+
+
+def _take_str_list(
+    record: Mapping[str, Any], path: str, consumed: set[str]
+) -> list[str] | None:
+    """Take a vector of strings; a malformed list stays auditable in ``unmapped``."""
+    value = _take(record, path, consumed)
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        consumed.discard(path)
+        return None
+    result: list[str] = []
+    for item in value:
+        text = _clean_str(item)
+        if text is None:
+            consumed.discard(path)
+            return None
+        result.append(text)
+    return result
+
+
+def _keep_in_unmapped(
+    record: Mapping[str, Any], path: str, consumed: set[str]
+) -> None:
+    """Leave a real value in ``unmapped`` when its OCSF slot is unavailable.
+
+    Zeek unset markers (``null``/``""``/``"-"``) are consumed without output
+    and never appear in ``unmapped``; every other value must stay auditable.
+    """
+    value = _get(record, path, _MISSING)
+    if value is _MISSING:
+        consumed.discard(path)
+        return
+    if value is None:
+        return
+    if isinstance(value, str) and value.strip() in ("", "-"):
+        return
+    consumed.discard(path)
+
+
 def _consume(record: Mapping[str, Any], path: str, consumed: set[str]) -> None:
     if _get(record, path, _MISSING) is not _MISSING:
         consumed.add(path)
@@ -862,23 +978,40 @@ def _host_list(value: Any, label: str) -> list[str]:
 def _id_endpoints(
     record: Mapping[str, Any], consumed: set[str]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    id_object = _get(record, "id")
-    if not isinstance(id_object, Mapping):
-        raise MappingError("record lacks id")
-    src_ip = _clean_str(id_object.get("orig_h"))
-    dst_ip = _clean_str(id_object.get("resp_h"))
+    """Extract the Zeek ``id`` 4-tuple from either JSON shape.
+
+    Zeek's JSON formatter flattens nested records into dotted keys
+    (``"id.orig_h"``), while the older checked-in fixtures use a nested
+    ``"id"`` object. Both shapes flatten to the same source paths, so the
+    same ``consumed`` bookkeeping works for either.
+    """
+    nested = record.get("id")
+    id_object = nested if isinstance(nested, Mapping) else None
+
+    def take(name: str) -> Any:
+        path = f"id.{name}"
+        if id_object is not None and name in id_object:
+            consumed.add(path)
+            return id_object[name]
+        if path in record:
+            consumed.add(path)
+            return record[path]
+        return _MISSING
+
+    src_ip = _clean_str(take("orig_h"))
+    dst_ip = _clean_str(take("resp_h"))
     if not src_ip or not dst_ip:
         raise MappingError("record lacks endpoint ip")
-    _consume(record, "id.orig_h", consumed)
-    _consume(record, "id.resp_h", consumed)
-    src_port = _port(id_object.get("orig_p"))
-    dst_port = _port(id_object.get("resp_p"))
-    origin_port = id_object.get("orig_p")
-    response_port = id_object.get("resp_p")
-    if origin_port is None or src_port is not None:
-        _consume(record, "id.orig_p", consumed)
-    if response_port is None or dst_port is not None:
-        _consume(record, "id.resp_p", consumed)
+    orig_p = take("orig_p")
+    resp_p = take("resp_p")
+    src_port = None if orig_p is _MISSING else _port(orig_p)
+    dst_port = None if resp_p is _MISSING else _port(resp_p)
+    # Unset markers are consumed; a wrong-typed/out-of-range port stays in
+    # ``unmapped`` instead of being silently dropped.
+    if orig_p is not _MISSING and orig_p is not None and src_port is None:
+        consumed.discard("id.orig_p")
+    if resp_p is not _MISSING and resp_p is not None and dst_port is None:
+        consumed.discard("id.resp_p")
     return _endpoint(src_ip, src_port), _endpoint(dst_ip, dst_port)
 
 
@@ -889,34 +1022,233 @@ def _endpoint(ip: str, port: int | None = None) -> dict[str, Any]:
     return endpoint
 
 
-def _http_url(host: str | None, uri: str | None) -> str | None:
+def _normalize_http_url(
+    host: str | None, uri: str | None
+) -> tuple[dict[str, Any] | None, set[str]]:
+    """Build the normalized OCSF ``url`` object from Zeek host/uri.
+
+    Normalization is deliberately conservative and one layer deep:
+
+    * hostnames are lower-cased and IPv6 literals lose their brackets in
+      ``hostname`` (``url_string`` keeps them);
+    * the default port for the scheme (http 80 / https 443) is removed from
+      both ``url_string`` and ``port``;
+    * ``path``/``query_string`` are percent-decoded exactly once; a malformed
+      escape or invalid UTF-8 leaves the raw component untouched and puts the
+      source field into the audit set so the caller preserves it in
+      ``unmapped``;
+    * ``url_string`` keeps the original percent-encoding (a valid URL) while
+      the decoded components stay available for matching.
+
+    The second return value lists source field names that could not be
+    normalized losslessly (``uri`` for illegal escapes, ``host`` when an
+    absolute URI and the Host header disagree).
+    """
+    audit: set[str] = set()
+    if not host and not uri:
+        return None, audit
+
+    scheme = "http"
+    authority = host
+    remainder = uri
     if uri:
         lowered = uri.lower()
         if lowered.startswith("http://") or lowered.startswith("https://"):
-            return uri
-        if uri.startswith("/"):
-            return f"http://{host}{uri}" if host else None
-        if host:
-            return f"http://{host}/{uri}"
-        return None
-    if host:
-        return f"http://{host}/"
-    return None
+            scheme = lowered.split("://", 1)[0]
+            rest = uri[len(scheme) + 3 :]
+            cut = len(rest)
+            for index, char in enumerate(rest):
+                if char in "/?#":
+                    cut = index
+                    break
+            authority = rest[:cut]
+            remainder = rest[cut:]
+            if host and _authority_key(host, scheme) != _authority_key(
+                authority, scheme
+            ):
+                # The absolute request target wins; the disagreeing Host
+                # header must stay auditable.
+                audit.add("host")
+    if not authority:
+        return None, audit
+
+    userinfo, hostname, port = _split_authority(authority)
+    hostname = hostname.lower()
+    if port is not None and port == _DEFAULT_PORTS.get(scheme):
+        port = None
+
+    fragment = ""
+    if remainder:
+        if "#" in remainder:
+            remainder, raw_fragment = remainder.split("#", 1)
+            fragment = f"#{raw_fragment}"
+        if "?" in remainder:
+            path_raw, query_raw = remainder.split("?", 1)
+        else:
+            path_raw, query_raw = remainder, None
+        if not path_raw:
+            path_raw = "/"
+        elif not path_raw.startswith("/"):
+            path_raw = "/" + path_raw
+    else:
+        path_raw, query_raw = "/", None
+
+    decoded_path = _percent_decode_once(path_raw)
+    decoded_query = None if query_raw is None else _percent_decode_once(query_raw)
+    if decoded_path is None or (query_raw is not None and decoded_query is None):
+        # Illegal escape: keep the raw components and flag the source field.
+        audit.add("uri")
+    path = path_raw if decoded_path is None else decoded_path
+    query = query_raw if decoded_query is None else decoded_query
+
+    displayed_host = f"[{hostname}]" if ":" in hostname else hostname
+    prefix = f"{userinfo}@" if userinfo else ""
+    netloc = f"{prefix}{displayed_host}"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    url_string = f"{scheme}://{netloc}{path_raw}"
+    if query_raw is not None:
+        url_string = f"{url_string}?{query_raw}"
+    url_string = f"{url_string}{fragment}"
+
+    url: dict[str, Any] = {
+        "url_string": url_string,
+        "scheme": scheme,
+        "hostname": hostname,
+        "port": port,
+        "path": path,
+        "query_string": query,
+    }
+    return url, audit
+
+
+def _split_authority(authority: str) -> tuple[str, str, int | None]:
+    userinfo, separator, hostport = authority.rpartition("@")
+    if not separator:
+        userinfo = ""
+        hostport = authority
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            raise MappingError("http host has an unterminated IPv6 literal")
+        hostname = hostport[1:end]
+        rest = hostport[end + 1 :]
+        if not rest:
+            port = None
+        elif rest.startswith(":"):
+            port = _authority_port(rest[1:])
+        else:
+            raise MappingError("http host has data after the IPv6 literal")
+    else:
+        hostname = hostport
+        port = None
+        if hostport.count(":") == 1:
+            head, tail = hostport.rsplit(":", 1)
+            if not tail.isdigit():
+                raise MappingError("http host has a non-numeric port")
+            hostname = head
+            port = _authority_port(tail)
+        elif ":" in hostport:
+            # Unbracketed IPv6 literal (technically invalid in a Host header,
+            # but seen from hand-written clients): no port can be parsed
+            # unambiguously, so keep the whole literal as the hostname.
+            hostname = hostport
+    if not hostname:
+        raise MappingError("http host is empty")
+    return userinfo, hostname, port
+
+
+def _authority_port(text: str) -> int:
+    if not text or not text.isdigit():
+        raise MappingError("http host port is not numeric")
+    port = int(text, 10)
+    if port > 65535:
+        raise MappingError("http host port is out of range")
+    return port
+
+
+def _authority_key(authority: str, scheme: str) -> str:
+    try:
+        userinfo, hostname, port = _split_authority(authority)
+    except MappingError:
+        return authority.lower()
+    if port is not None and port == _DEFAULT_PORTS.get(scheme):
+        port = None
+    displayed = f"[{hostname.lower()}]" if ":" in hostname else hostname.lower()
+    netloc = f"{displayed}:{port}" if port is not None else displayed
+    return f"{userinfo}@{netloc}" if userinfo else netloc
+
+
+def _percent_decode_once(text: str) -> str | None:
+    """Decode one layer of valid ``%HH`` escapes; ``None`` on illegal input.
+
+    ``+`` is not treated as a space (that is form encoding, not URI
+    encoding), and escapes are not decoded recursively. UTF-8 byte runs are
+    decoded strictly so the result is lossless; invalid escapes or invalid
+    UTF-8 return ``None`` and the caller keeps the raw text.
+    """
+    if "%" not in text:
+        return text
+    result: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != "%":
+            result.append(char)
+            index += 1
+            continue
+        buffer = bytearray()
+        cursor = index
+        while cursor < length and text[cursor] == "%":
+            if cursor + 2 >= length:
+                return None
+            pair = text[cursor + 1 : cursor + 3]
+            if pair[0] not in _HEX_DIGITS or pair[1] not in _HEX_DIGITS:
+                return None
+            buffer.append(int(pair, 16))
+            cursor += 3
+        try:
+            result.append(buffer.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
+        index = cursor
+    return "".join(result)
 
 
 def _http_headers(headers: Any) -> list[dict[str, Any]]:
-    if not isinstance(headers, Mapping):
-        raise MappingError("http headers is not an object")
-    result: list[dict[str, Any]] = []
-    for name, value in headers.items():
-        if value is None:
-            rendered = None
-        elif isinstance(value, str):
-            rendered = value
-        else:
-            rendered = str(value)
-        result.append({"name": str(name), "value": rendered})
-    return result
+    """Render raw headers as the OCSF ``http_headers`` array.
+
+    Accepts either an object (legacy writer shape) or an already-OCSF-shaped
+    array of ``{"name", "value"}`` objects. Anything else fails the record so
+    the raw fallback preserves it instead of dropping it silently.
+    """
+    if isinstance(headers, Mapping):
+        return [_header_entry(name, value) for name, value in headers.items()]
+    if isinstance(headers, list):
+        result: list[dict[str, Any]] = []
+        for item in headers:
+            if not isinstance(item, Mapping):
+                raise MappingError("http headers array item is not an object")
+            if "name" not in item or set(item) - {"name", "value"}:
+                raise MappingError(
+                    "http headers array item must contain only name/value"
+                )
+            result.append(_header_entry(item.get("name"), item.get("value")))
+        return result
+    raise MappingError("http headers is neither an object nor an array")
+
+
+def _header_entry(name: Any, value: Any) -> dict[str, Any]:
+    if not isinstance(name, str) or not name.strip():
+        raise MappingError("http header name is not a non-empty string")
+    if value is None:
+        rendered = None
+    elif isinstance(value, str):
+        rendered = value
+    else:
+        rendered = str(value)
+    return {"name": name, "value": rendered}
 
 
 def _first_mime_type(value: Any) -> str | None:

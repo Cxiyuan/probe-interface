@@ -15,8 +15,8 @@ EXPECTED_PINS = {
 
 
 def test_versions(contract):
-    assert contract.contract_version == "1.0.0"
-    assert contract.event_version == "1.0.0"
+    assert contract.contract_version == "1.1.0"
+    assert contract.event_version == "1.1.0"
     assert contract.ocsf_version == "1.10.0"
 
 

@@ -25,16 +25,16 @@ def test_consume_both_topics(fixtures_dir: Path, contract):
     assert reports_ok(reports)
     zeek, alert = reports
 
-    assert zeek.produced == 7
-    assert zeek.consumed == 7
+    assert zeek.produced == 11
+    assert zeek.consumed == 11
     assert zeek.errors == 0
-    assert zeek.warnings == 8
+    assert zeek.warnings == 11
     assert zeek.raw_fallback == 1
     assert zeek.event_types == {
-        "zeek.conn": 3,
-        "zeek.dns": 1,
-        "zeek.http": 1,
-        "zeek.ssl": 1,
+        "zeek.conn": 4,
+        "zeek.dns": 2,
+        "zeek.http": 2,
+        "zeek.ssl": 2,
         "zeek.files": 1,
     }
 

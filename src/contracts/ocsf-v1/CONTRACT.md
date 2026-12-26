@@ -9,8 +9,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| contract version | `1.0.0` |
-| event version | `1.0.0` |
+| contract version | `1.1.0` |
+| event version | `1.1.0` |
 | OCSF pin | `1.10.0` |
 | owner（provisional） | probe 团队代管 |
 | 平台 owner | 平台启动后确认；变更走 contract version |
@@ -24,8 +24,8 @@ artifact（均在本目录，允许跟踪）：
 | `MAPPING.md` | 逐 stream 字段映射表与 no-silent-drop 规则 |
 | `contract.json` | 机器可读 pin：版本、topic、event_type、扩展命名空间、已知属性、分区键 |
 | `schema/event.schema.json` | JSON Schema 2020-12：envelope + 六个 event_type 的 payload |
-| `fixtures/raw/` | 原始 Zeek / Suricata EVE 输入（conn/dns/http/ssl/files/alert + fallback） |
-| `fixtures/events/` | 六个核心示例事件 + raw fallback + unknown-attribute 审计样例 |
+| `fixtures/raw/` | 原始 Zeek / Suricata EVE 输入：嵌套 `id` 回归样例 + Zeek 9.0.2 JSON formatter 扁平 `id.*` 真实形状（`*-flat.json`）+ fallback |
+| `fixtures/events/` | 六个核心示例事件 + raw fallback + unknown-attribute 审计样例 + 四个扁平形状 golden |
 | `fixtures/topics/` | `probe.zeek.v1.ndjson` / `probe.suricata.alert.v1.ndjson` 两个 topic 流 |
 | `fixtures/invalid/cases.json` | 负例：对 golden event 做显式 mutation，声明期望 finding code |
 | `tools/probe_ocsf/` | 可执行库：contract / ids / mapper / validator / mock consumer / CLI |
@@ -76,10 +76,11 @@ partitioner，只用于展示同一 key 落到同一分区。
    `payload=null ⇒ raw` 非空对象、`payload` 为 object ⇒ `raw=null`、各 class 追加必填
    （`src_endpoint.ip`、`dst_endpoint.ip`、
    conn/ssl 的 `connection_info.protocol_num`、`tls.version`、`http_request.http_method`、
-   `http_request.url.url_string`、`query.hostname`、`query.type`、`rcode`、
-   `finding_info.uid`、`finding_info.title` 等）。`zeek.files` 单独放宽：至少一个端点、
-   `connection_info` 可选（`protocol_num` 可空）、`initiator_id=0`、
-   `probe.file.tx_hosts/rx_hosts` 必须存在。
+   `http_request.url.url_string`/`scheme`/`hostname`/`port`/`path`/`query_string`、
+   `query.hostname`、`query.type`、
+   `rcode`、`finding_info.uid`、`finding_info.title` 等）。`http_response` 出现时 `code`
+   必填且为 100–599。`zeek.files` 单独放宽：至少一个端点、`connection_info` 可选
+   （`protocol_num` 可空）、`initiator_id=0`、`probe.file.tx_hosts/rx_hosts` 必须存在。
 2. **语义校验**（JSON Schema 无法表达的部分）：
 
 | code | 级别 | 规则 |
@@ -128,9 +129,14 @@ OCSF/`probe.*` 的最终字段上，否则必须原样留在 `unmapped`；`tests
    原样保留（如 `history`、`proto`、`alert.gid`）。已在映射表内但类型无法按契约转换的值
    （如负数计数、非字符串 host、非字符串 `uid`/`community_id`）同样留在 `unmapped`，不得
    静默丢弃。HTTP 的保留策略：`status_code` 缺失或越界时不输出 `http_response`，越界的
-   `status_code` 与全部 body length 原值留在 `unmapped`；两个 body length 别名同时存在时
+   `status_code`、全部 body length、`status_msg`/`status`、`content_type` 原值留在
+   `unmapped`；两个 body length 别名同时存在时
    只有一个进 `http_response.length`，另一个留在 `unmapped`；`resp_mime_types` 为空或没有
-   可用值时整个原值留在 `unmapped`。`unmapped` 是 OCSF 1.10.0 为
+   可用值时整个原值留在 `unmapped`；非法 URL percent-encoding/UTF-8 时仍输出保守 URL，
+   同时把 `uri` 原值留在 `unmapped`；绝对 URI 与 `host` 冲突时 `host` 留在 `unmapped`。
+   `username`、`version`、`orig_fuids`/`resp_fuids`、`content_type` 均有显式落点
+   （`probe.http.*` 或 `http_response.content_type`）或 `unmapped` 兜底。
+   `unmapped` 是 OCSF 1.10.0 为
    source-specific 数据提供的标准容器；DESIGN §5 要求“保留原始 payload + raw 标记”，而
    `raw` 不得与 `payload` 重复堆同一字段，因此部分映射的事件用 `unmapped` 落原始字段，
    而非重复整条 raw。此为实现层解释，不改 §5 的“不得静默丢弃”决策。`payload` 为非 null
@@ -181,6 +187,13 @@ OCSF/`probe.*` 的最终字段上，否则必须原样留在 `unmapped`；`tests
 - 扩展命名空间随 contract version 版本化；`probe.oracle`/`probe.es` 在 WP10/WP11 完成前
   始终为 `reserved`。
 
+### 变更记录
+
+| 版本 | 日期 | 变更 |
+| --- | --- | --- |
+| `1.1.0` | 2026-12-27 | minor（additive，无新 event_type/topic）：<br>1. mapper 接受 Zeek 9.0.2 JSON formatter 的扁平 `id.*` 形状，与嵌套 `id` 等价；新增 conn/dns/http/ssl flat raw fixture、golden 与 topic 条目。<br>2. HTTP URL 显式输出 `url_string`/`scheme`/`hostname`/`port`/`path`/`query_string`，并定义 host 小写、默认端口移除、path/query 拆分、单层 percent-decoding；新 `version`→`http_request.version`、`status_msg`/`status`→`http_response.status`、`content_type`→`http_response.content_type`、`username`/`orig_fuids`/`resp_fuids`→`probe.http.*`、headers→`http_request.http_headers`。<br>3. TLS `curve`/`resumed`/`established`/`next_protocol`/`cert_chain_fps`（SHA-256）落 `probe.tls.*`；停止映射/伪造 `tls.ja3_hash`/`ja3s_hash`（Zeek 9.0.2 默认日志无来源）。<br>4. schema/validator/`contract.json`/fixtures/MAPPING/CONTRACT 同步；`event_version` 升 `1.1.0`。 |
+| `1.0.0` | 2026-12-24 | 初版：六个 pin、两个 topic、envelope/schema/validator/mock consumer 与嵌套 fixture 基线。 |
+
 ## 9. 与 DESIGN 的已知偏差/解释（提请 QA/平台确认，不擅自重开）
 
 1. **`http_request.headers`**：DESIGN §4.1 写 `http_request.headers`，但 OCSF 1.10.0 的
@@ -200,6 +213,30 @@ OCSF/`probe.*` 的最终字段上，否则必须原样留在 `unmapped`；`tests
    Informational…5 Critical，与 Suricata 的 1 高/3 中方向不同；这是已冻结的 provisional
    选择，本实现不翻转，提请平台确认。
 7. **`unmapped` vs raw**：见 §5.3。
+8. **Zeek 扁平 `id.*`**：DESIGN 的示例按嵌套 `id` 对象书写；Zeek 9.0.2 JSON formatter 实际
+   输出 `id.orig_h` 等 dotted key。mapper 两种形状都接受且结果一致（v1.1.0），避免参考
+   实现与真实 writer 输出脱节。嵌套形状保留为回归 fixture。
+9. **HTTP URL scheme**：`http.log` 只有明文 HTTP，相对 URI 因此默认 `http://`；绝对
+   request-target 的 scheme 优先（`http`/`https`）。`https` 仅可能来自绝对 URI，不表示
+   probe 解出 TLS 内层 HTTP。`url` 的六个字段始终输出；默认端口移除后 `port=null`，
+   无 query 时 `query_string=null`。`url_string` 保留原始 percent-encoding，
+   `path`/`query_string` 只解码一层；非法编码保留原 component 并审计 `uri`。
+10. **HTTP `status_msg`/`status`**：Zeek 实际字段是 `status_msg`，写入 OCSF
+    `http_response.status`；`status` 仅作兼容别名，冲突时 `status_msg` 优先、`status` 留在
+    `unmapped`。无有效 `status_code` 时不输出 `http_response`，这些响应侧字段全部留在
+    `unmapped`。
+11. **HTTP `username`/`content_type`/fuid**：OCSF 1.10.0 HTTP Request 无 basic-auth username
+    字段，`username` 落 `probe.http.username`；`content_type` 只在 raw 明确提供时写入
+    `http_response.content_type`（Zeek 9.0.2 默认 `http.log` 无此列）；`orig_fuids`/
+    `resp_fuids` 是 Zeek `http/entities.zeek` 的向量，落 `probe.http.*`。
+12. **TLS 扩展属性与 ja3**：OCSF 1.10.0 `tls` 无 `curve`/`resumed`/`established`/
+    `next_protocol`，这些落 `probe.tls`；`cert_chain_fps` 是 SHA-256 指纹向量，扩展字段名
+    明确为 `cert_chain_fps_sha256`（OCSF `certificate_chain` 是证书序列号，不能复用）。
+    Zeek 9.0.2 默认 `ssl.log` 无 `ja3`/`ja3s` 列，参考 mapper **不映射、不伪造**
+    `tls.ja3_hash`/`tls.ja3s_hash`；raw 若带这两个键则原值进 `unmapped`。
+13. **扁平 fixture 的真实性**：`fixtures/raw/zeek/*-flat.json` 的字段集按 Zeek 9.0.2 默认
+    writer/脚本输出构造（`include_unset_fields=false`、`TS_EPOCH`），值本身是合成的测试数据；
+    它们验证的是 JSON 形状与字段集合，不是抓包内容。
 
 ## 10. 使用
 

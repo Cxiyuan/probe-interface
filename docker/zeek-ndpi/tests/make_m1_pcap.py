@@ -23,12 +23,12 @@ def checksum(data):
 
 
 class PcapWriter:
-    def __init__(self, path):
+    def __init__(self, path, start_seconds=1700000000):
         self._output = open(path, "wb")  # noqa: SIM115
         self._output.write(
             struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
         )
-        self._seconds = 1700000000
+        self._seconds = start_seconds
         self._microseconds = 0
         self._ident = 1
 

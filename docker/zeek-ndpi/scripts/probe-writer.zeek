@@ -4,6 +4,17 @@
 ##! Unix domain socket. notice is deliberately left on the default ASCII
 ##! writer and is never sent to the connector.
 ##!
+##! P0-5 certificate fields: the probe-uds filter created below sets no
+##! $exclude, so every &log column of a stream is formatted. For ssl this
+##! means a TLS <= 1.2 flow that carries a server Certificate message keeps
+##! subject/issuer (RFC 2253 names) and the SHA256 cert_chain_fps array in
+##! the raw JSON, even though the base ASCII filter excludes subject/issuer
+##! via SSL::log_include_server_certificate_subject_issuer=F. TLS 1.3
+##! encrypts the Certificate message, so those columns simply stay unset;
+##! ProbeUdsWriter formats with include_unset_fields=false, so unset
+##! optional fields are omitted instead of being fabricated as empty values.
+##! tests/writer_e2e.py scores this (scenario 3b) on a real TLS 1.2 chain.
+##!
 ##! The writer keeps a bounded per-stream in-memory queue and never blocks
 ##! Zeek's logging thread. Queue overflow and connector/Kafka failures drop
 ##! new records and are audited on stderr as "PROBE_UDS audit ...". There is

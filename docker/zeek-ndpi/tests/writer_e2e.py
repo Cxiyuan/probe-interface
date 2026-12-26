@@ -15,6 +15,12 @@ Scenarios:
      valid envelopes to the mock Kafka sink; no ASCII conn/http/dns/ssl/files
      logs exist; observed_at is computed from the original Zeek `ts` (epoch
      seconds); the five ndpi_* fields survive writer -> connector -> sink.
+  3b. Certificate flow: a synthetic TLS 1.2 handshake carrying a two-cert
+     server chain (make_cert_pcap.py) reaches the same writer path. The ssl
+     raw JSON must contain subject/issuer equal to the certificate DNs and
+     cert_chain_fps as the ordered SHA256 chain. Certificate-less TLS flows
+     from the M1 pcap (TLS 1.2 and TLS 1.3) must keep those columns absent;
+     nothing is fabricated for them.
   4. Suricata alert path: a real EVE alert reaches the second topic, so both
      Kafka topics have valid envelopes.
   5. Connector restart: a long-lived Zeek timer keeps producing records while
@@ -91,6 +97,12 @@ NDPI_EXPECTED = {
 }
 TIMER_NOTICE = "writer e2e notice must stay on the ASCII notice.log"
 RFC3339_MS = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d{3})Z$")
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+SSL_CERT_FIELDS = ("subject", "issuer", "cert_chain_fps")
+# M1 pcap TLS flows that never send a Certificate message: TLS 1.2 (40001)
+# and TLS 1.3 (40002). TLS 1.3 certificates are encrypted and unobservable.
+NO_CERT_SSL_PORTS = (40001, 40002)
+CERT_MANIFEST = "cert-tls12.manifest.json"
 
 
 class E2EFailure(Exception):
@@ -328,21 +340,21 @@ class Docker:
             timeout=120,
         )
 
-    def run_pcap(self, uid, gid):
-        run_dir = os.path.join(self.root, "run")
-        os.makedirs(run_dir, exist_ok=True)
+    def run_pcap(self, uid, gid, pcap="m1.pcap", run_dir="run"):
+        run_path = os.path.join(self.root, run_dir)
+        os.makedirs(run_path, exist_ok=True)
         os.makedirs(os.path.join(self.root, "home"), exist_ok=True)
         return self.run(
             [
                 "--rm",
                 "--user", f"{uid}:{gid}",
                 "-v", self.root + ":/work",
-                "-w", "/work/run",
+                "-w", f"/work/{run_dir}",
                 "-e", "HOME=/work/home",
                 "--entrypoint", "zeek",
                 self.image,
                 "-C",
-                "-r", "/work/pcap/m1.pcap",
+                "-r", f"/work/pcap/{pcap}",
                 "/opt/zeek-ndpi/scripts/main.zeek",
                 "/opt/zeek-ndpi/scripts/probe-writer.zeek",
                 "ProbeWriter::socket_path=/work/zeek-log.sock",
@@ -509,7 +521,7 @@ def parse_observed_ms(text):
     return base * 1000 + int(match.group(2))
 
 
-def validate_zeek_envelope(wrapper):
+def validate_zeek_envelope(wrapper, ts_range=(1700000000.0, 1700000100.0)):
     check(isinstance(wrapper, dict), "mock Kafka line is not an object")
     envelope = wrapper.get("value")
     check(isinstance(envelope, dict),
@@ -547,10 +559,11 @@ def validate_zeek_envelope(wrapper):
           f"Zeek ts must stay a JSON number, got {ts!r}")
     check(abs(observed_ms - round(float(ts) * 1000.0)) <= 1,
           f"observed_at {envelope['observed_at']} is not the Zeek ts {ts!r}")
-    # pcap generator uses 1700000000 + 1ms per packet; keep the epoch seconds
-    # range assertion so a string/format change cannot slip through.
-    check(1700000000.0 <= float(ts) < 1700000100.0,
-          f"unexpected pcap ts: {ts!r}")
+    # The pcap generators use fixed epochs: m1.pcap starts at 1700000000,
+    # cert-tls12.pcap at 1700000200, with 1ms per packet. Keep the range
+    # assertion so a string/format change cannot slip through.
+    check(ts_range[0] <= float(ts) < ts_range[1],
+          f"unexpected pcap ts: {ts!r} (expected {ts_range[0]}..{ts_range[1]})")
 
     community_id = envelope.get("community_id")
     if isinstance(community_id, str) and community_id:
@@ -561,10 +574,12 @@ def validate_zeek_envelope(wrapper):
     return envelope, wrapper
 
 
-def find_conn_by_port(records, port):
+def find_event_view_by_port(records, event_type, port):
+    """Return (wrapper, view_name, view) for the first event of event_type
+    whose id.orig_p matches port."""
     for wrapper in records:
         envelope = wrapper.get("value")
-        if not isinstance(envelope, dict) or envelope.get("event_type") != "zeek.conn":
+        if not isinstance(envelope, dict) or envelope.get("event_type") != event_type:
             continue
         for name, view in views(envelope):
             # Zeek's JSON formatter flattens nested records into dotted field
@@ -576,8 +591,99 @@ def find_conn_by_port(records, port):
                 if isinstance(ident, dict):
                     orig_port = ident.get("orig_p")
             if orig_port == port:
-                return name, view, envelope
+                return wrapper, name, view
     return None, None, None
+
+
+def find_conn_by_port(records, port):
+    wrapper, name, view = find_event_view_by_port(records, "zeek.conn", port)
+    return name, view, wrapper.get("value") if wrapper is not None else None
+
+
+def ssl_views(records):
+    """Every raw/unmapped ssl view received so far, for failure messages."""
+    output = []
+    for wrapper in records:
+        envelope = wrapper.get("value")
+        if isinstance(envelope, dict) and envelope.get("event_type") == "zeek.ssl":
+            output.extend(view for _, view in views(envelope))
+    return output
+
+
+def dump_ssl_views(records):
+    return json.dumps(ssl_views(records), ensure_ascii=False, sort_keys=True)
+
+
+def check_cert_ssl_record(records, manifest):
+    """P0-5: a TLS 1.2 certificate flow keeps subject/issuer/cert_chain_fps in
+    the ssl raw JSON. Every assertion prints the received ssl payload."""
+    port = manifest["client_port"]
+    wrapper, view_name, view = find_event_view_by_port(records, "zeek.ssl", port)
+    check(view is not None,
+          f"no zeek.ssl record for certificate client port {port}; "
+          f"received ssl raw: {dump_ssl_views(records)}")
+    validate_zeek_envelope(wrapper, tuple(manifest["ts_range"]))
+    check(view.get("version") == manifest["tls_version"],
+          f"certificate flow version is {view.get('version')!r}, expected "
+          f"{manifest['tls_version']!r}; ssl raw: {json.dumps(view)}")
+    log(f"cert ssl raw ({view_name}): {json.dumps(view, sort_keys=True)}")
+
+    for field in ("subject", "issuer"):
+        check(field in view,
+              f"ssl raw is missing {field!r}; ssl raw: {json.dumps(view)}")
+        check(bool(view[field]),
+              f"ssl raw {field!r} is empty; ssl raw: {json.dumps(view)}")
+        check(view[field] == manifest[field],
+              f"ssl raw {field}={view[field]!r}, expected {manifest[field]!r}; "
+              f"ssl raw: {json.dumps(view)}")
+
+    check("cert_chain_fps" in view,
+          f"ssl raw is missing 'cert_chain_fps'; ssl raw: {json.dumps(view)}")
+    fingerprints = view["cert_chain_fps"]
+    check(isinstance(fingerprints, list) and fingerprints,
+          f"cert_chain_fps must be a non-empty array; "
+          f"ssl raw: {json.dumps(view)}")
+    check(all(isinstance(fp, str) and SHA256_HEX.match(fp)
+              for fp in fingerprints),
+          f"cert_chain_fps must be SHA256 hex strings, got {fingerprints!r}; "
+          f"ssl raw: {json.dumps(view)}")
+    check(fingerprints == manifest["cert_chain_fps_sha256"],
+          f"cert_chain_fps={fingerprints!r}, expected "
+          f"{manifest['cert_chain_fps_sha256']!r} (leaf -> CA order); "
+          f"ssl raw: {json.dumps(view)}")
+    log(f"certificate flow validated: subject={view['subject']!r} "
+        f"issuer={view['issuer']!r} cert_chain_fps={fingerprints!r}")
+
+
+def check_no_cert_ssl_records(records, ports):
+    """Flows without a Certificate message must not fabricate cert columns."""
+    for port in ports:
+        _, view_name, view = find_event_view_by_port(records, "zeek.ssl", port)
+        check(view is not None,
+              f"no zeek.ssl record for client port {port}; "
+              f"received ssl raw: {dump_ssl_views(records)}")
+        leaked = [field for field in SSL_CERT_FIELDS if field in view]
+        check(not leaked,
+              f"certificate-less TLS flow port {port} unexpectedly has "
+              f"{leaked}; ssl raw: {json.dumps(view)}")
+        log(f"no-cert ssl port={port} view={view_name} "
+            f"version={view.get('version')!r}: "
+            f"{', '.join(SSL_CERT_FIELDS)} absent")
+
+
+def check_no_ascii_routed_logs(root, run_dir):
+    for name in ROUTED_ASCII_LOGS:
+        path = os.path.join(root, run_dir, name)
+        if not os.path.exists(path):
+            continue
+        # The base streams create their default ASCII writer before zeek_init
+        # can remove it, so a header-only file may exist. No record line
+        # (everything starts with '#') may be written.
+        lines = [line for line in read_text(path).splitlines() if line.strip()]
+        records = [line for line in lines if not line.startswith("#")]
+        check(not records,
+              f"routed stream {name} in {run_dir} still wrote ASCII records: "
+              f"{records[:3]!r}")
 
 
 def wait_zeek_records(connector, predicate, timeout, what):
@@ -878,10 +984,10 @@ def main():
 
         # 3. real Zeek pcap -> writer -> connector -> mock Kafka
         os.makedirs(os.path.join(root, "pcap"), exist_ok=True)
-        run([sys.executable,
-             os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "make_m1_pcap.py"),
-             os.path.join(root, "pcap")], timeout=60)
+        tests_dir = os.path.dirname(os.path.abspath(__file__))
+        for generator in ("make_m1_pcap.py", "make_cert_pcap.py"):
+            run([sys.executable, os.path.join(tests_dir, generator),
+                 os.path.join(root, "pcap")], timeout=60)
         connector.start()
         status, body = http_get(connector.health_port, "/api/v1/health")
         check(status == 200 and json.loads(body)["state"] == "A",
@@ -896,18 +1002,7 @@ def main():
         for stream in ROUTED_STREAMS:
             check(f"PROBE_UDS writer attached: stream={stream} " in zeek_log,
                   f"writer did not attach to {stream}:\n{zeek_log}")
-        for name in ROUTED_ASCII_LOGS:
-            path = os.path.join(root, "run", name)
-            if not os.path.exists(path):
-                continue
-            # The base streams create their default ASCII writer before
-            # zeek_init can remove it, so a header-only file may exist. No
-            # record line (everything starts with '#') may be written.
-            lines = [line for line in read_text(path).splitlines() if line.strip()]
-            records = [line for line in lines if not line.startswith("#")]
-            check(not records,
-                  f"routed stream {name} still wrote ASCII records: "
-                  f"{records[:3]!r}")
+        check_no_ascii_routed_logs(root, "run")
         log("pcap run: all five streams attached, no ASCII records for routed streams")
 
         def has_baseline(records):
@@ -919,9 +1014,38 @@ def main():
             return all(find_conn_by_port(records, port)[1] is not None
                        for port in NDPI_EXPECTED)
 
-        records = wait_zeek_records(connector, has_baseline, 20.0,
-                                    "conn/http/dns envelopes on mock Kafka")
-        check_pcap_records(read_json_lines(connector.sink(ZEEK_TOPIC)))
+        wait_zeek_records(connector, has_baseline, 20.0,
+                          "conn/http/dns envelopes on mock Kafka")
+        m1_records = read_json_lines(connector.sink(ZEEK_TOPIC))
+        check_pcap_records(m1_records)
+        check_no_cert_ssl_records(m1_records, NO_CERT_SSL_PORTS)
+
+        # 3b. P0-5: TLS 1.2 certificate flow on the same writer path.
+        with open(os.path.join(root, "pcap", CERT_MANIFEST),
+                  encoding="utf-8") as handle:
+            cert_manifest = json.load(handle)
+        cert_log = docker.run_pcap(uid, gid, pcap="cert-tls12.pcap",
+                                   run_dir="run-cert")
+        for line in cert_log.splitlines():
+            if "PROBE_UDS" in line:
+                log("cert zeek: " + line)
+        check("PROBE::UDSWriter plugin loaded" in cert_log,
+              f"writer plugin did not load for the cert pcap:\n{cert_log}")
+        for stream in ROUTED_STREAMS:
+            check(f"PROBE_UDS writer attached: stream={stream} " in cert_log,
+                  f"writer did not attach to {stream} for the cert pcap:\n"
+                  f"{cert_log}")
+        check_no_ascii_routed_logs(root, "run-cert")
+
+        def has_cert_ssl(all_records):
+            _, _, view = find_event_view_by_port(
+                all_records, "zeek.ssl", cert_manifest["client_port"])
+            return view is not None
+
+        cert_records = wait_zeek_records(
+            connector, has_cert_ssl, 20.0,
+            "certificate flow ssl envelope on mock Kafka")
+        check_cert_ssl_record(cert_records, cert_manifest)
 
         # 4. both topics: real EVE alert through the connector
         send_suricata_alert(connector, "2026-12-26T01:02:03.456Z")
@@ -931,7 +1055,9 @@ def main():
         run_timer_scenarios(docker, connector, root, 0, 0)
 
         log("writer e2e OK: real Zeek -> PROBE_UDS -> connector -> mock Kafka, "
-            "nDPI preserved, reconnect recovered, C audited with no cache")
+            "nDPI preserved, TLS 1.2 cert subject/issuer/cert_chain_fps "
+            "preserved, no-cert flows keep the columns absent, reconnect "
+            "recovered, C audited with no cache")
     except (E2EFailure, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         exit_code = 1
         print(f"writer e2e FAILED: {exc}", file=sys.stderr)

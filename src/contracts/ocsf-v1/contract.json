@@ -1,6 +1,6 @@
 {
-  "contract_version": "1.0.0",
-  "event_version": "1.0.0",
+  "contract_version": "1.1.0",
+  "event_version": "1.1.0",
   "ocsf_version": "1.10.0",
   "owner": "probe (provisional); platform confirmation pending",
   "product": {
@@ -120,11 +120,11 @@
     },
     "probe.http": {
       "status": "active",
-      "description": "HTTP bodies and MIME types that OCSF 1.10.0 has no stable position for."
+      "description": "HTTP fields without a stable OCSF 1.10.0 position: bodies, MIME types, basic-auth username and Zeek file fuid vectors."
     },
     "probe.tls": {
       "status": "active",
-      "description": "TLS validation status (no stable OCSF 1.10.0 field)."
+      "description": "TLS parameters without a stable OCSF 1.10.0 position: validation status, curve, resumed/established flags, ALPN (next_protocol) and SHA-256 certificate-chain fingerprints."
     },
     "probe.file": {
       "status": "active",

@@ -1,0 +1,21 @@
+{
+  "ts": 1798202096.789,
+  "uid": "C4",
+  "id.orig_h": "10.0.0.1",
+  "id.orig_p": 51516,
+  "id.resp_h": "10.0.0.2",
+  "id.resp_p": 443,
+  "version": "TLSv1.3",
+  "cipher": "TLS_AES_128_GCM_SHA256",
+  "curve": "x25519",
+  "server_name": "example.test",
+  "resumed": false,
+  "next_protocol": "h2",
+  "established": true,
+  "cert_chain_fps": [
+    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+  ],
+  "client_cert_chain_fps": [],
+  "sni_matches_cert": true
+}

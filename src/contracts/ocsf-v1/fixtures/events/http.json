@@ -2,7 +2,7 @@
   "probe_id": "probe-01",
   "source": "zeek",
   "event_type": "zeek.http",
-  "event_version": "1.0.0",
+  "event_version": "1.1.0",
   "event_id": "01J00000000000000000000002",
   "observed_at": "2026-12-25T12:34:56.789Z",
   "community_id": "1:abcdef",
@@ -40,23 +40,42 @@
       "http_method": "POST",
       "url": {
         "url_string": "http://example.test/a?x=1",
-        "hostname": "example.test"
+        "scheme": "http",
+        "hostname": "example.test",
+        "port": null,
+        "path": "/a",
+        "query_string": "x=1"
       },
+      "version": "1.1",
       "user_agent": "curl/8",
-      "body_length": 3
+      "body_length": 3,
+      "http_headers": [
+        {
+          "name": "Host",
+          "value": "example.test"
+        },
+        {
+          "name": "User-Agent",
+          "value": "curl/8"
+        }
+      ]
     },
     "http_response": {
       "code": 200,
-      "length": 42
+      "length": 42,
+      "status": "OK",
+      "content_type": "text/plain"
     },
     "probe": {
       "http": {
-        "response_mime_type": "text/plain"
+        "username": "alice",
+        "response_mime_type": "text/plain",
+        "orig_fuids": ["FREQ1"],
+        "resp_fuids": ["FRESP1"]
       }
     },
     "unmapped": {
-      "trans_depth": 1,
-      "status_msg": "OK"
+      "trans_depth": 1
     }
   },
   "raw": null

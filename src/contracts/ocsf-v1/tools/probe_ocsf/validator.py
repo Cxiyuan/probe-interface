@@ -165,7 +165,8 @@ def _validate_semantics(
             result.add(
                 "envelope.unknown_field",
                 key,
-                "envelope key is not part of contract v1.0.0; ignored after audit",
+                "envelope key is not part of contract "
+                f"v{contract.contract_version}; ignored after audit",
                 WARNING,
             )
 
@@ -220,7 +221,8 @@ def _validate_semantics(
             result.add(
                 "payload.unknown_attribute",
                 key,
-                "attribute is not registered in contract v1.0.0; preserved for audit",
+                "attribute is not registered in contract "
+                f"v{contract.contract_version}; preserved for audit",
                 WARNING,
             )
 
@@ -270,7 +272,8 @@ def _validate_semantics(
                 result.add(
                     "probe.unregistered_namespace",
                     f"probe.{domain}",
-                    "extension namespace is not registered in contract v1.0.0",
+                    "extension namespace is not registered in contract "
+                    f"v{contract.contract_version}",
                     WARNING,
                 )
 

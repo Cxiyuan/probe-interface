@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "probe-owned provisional OCSF 1.10.0 contract v1.0.0 envelope schema. OCSF base classes only; no optional profile is enabled. Unknown attributes are permitted by the schema and audited by the validator (see ../CONTRACT.md section 6).",
+  "$comment": "probe-owned provisional OCSF 1.10.0 contract v1.1.0 envelope schema. OCSF base classes only; no optional profile is enabled. Unknown attributes are permitted by the schema and audited by the validator (see ../CONTRACT.md section 6).",
   "title": "probe OCSF v1 event envelope",
   "description": "Envelope plus pinned OCSF 1.10.0 payload for probe.zeek.v1 and probe.suricata.alert.v1. A null payload is the raw fallback and requires a non-empty raw object.",
   "type": "object",
@@ -31,7 +31,7 @@
       "enum": ["zeek.conn", "zeek.dns", "zeek.http", "zeek.ssl", "zeek.files", "suricata.alert"]
     },
     "event_version": {
-      "const": "1.0.0"
+      "const": "1.1.0"
     },
     "event_id": {
       "type": "string",
@@ -305,10 +305,25 @@
         "http_method": {"type": "string", "minLength": 1},
         "url": {
           "type": "object",
-          "required": ["url_string"],
+          "required": [
+            "url_string",
+            "scheme",
+            "hostname",
+            "port",
+            "path",
+            "query_string"
+          ],
           "properties": {
             "url_string": {"type": "string", "minLength": 1},
-            "hostname": {"type": ["string", "null"], "minLength": 1}
+            "scheme": {"enum": ["http", "https"]},
+            "hostname": {"type": "string", "minLength": 1},
+            "port": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "maximum": 65535
+            },
+            "path": {"type": "string", "minLength": 1, "pattern": "^/"},
+            "query_string": {"type": ["string", "null"]}
           },
           "additionalProperties": true
         },
@@ -329,6 +344,7 @@
       "properties": {
         "code": {"type": "integer", "minimum": 100, "maximum": 599},
         "length": {"type": ["integer", "null"], "minimum": 0},
+        "status": {"type": ["string", "null"]},
         "content_type": {"type": ["string", "null"]},
         "http_headers": {
           "type": "array",
@@ -403,16 +419,33 @@
     "probeHttp": {
       "type": "object",
       "properties": {
+        "username": {"type": ["string", "null"]},
         "request_body": {"type": ["string", "null"]},
         "response_body": {"type": ["string", "null"]},
-        "response_mime_type": {"type": ["string", "null"]}
+        "response_mime_type": {"type": ["string", "null"]},
+        "orig_fuids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "resp_fuids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
       },
       "additionalProperties": true
     },
     "probeTls": {
       "type": "object",
       "properties": {
-        "validation_status": {"type": ["string", "null"]}
+        "validation_status": {"type": ["string", "null"]},
+        "curve": {"type": ["string", "null"]},
+        "resumed": {"type": ["boolean", "null"]},
+        "established": {"type": ["boolean", "null"]},
+        "next_protocol": {"type": ["string", "null"]},
+        "cert_chain_fps_sha256": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        }
       },
       "additionalProperties": true
     },

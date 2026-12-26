@@ -1,6 +1,6 @@
 """ULID event_id generation (contract v1 implementation parameter).
 
-SPK-03 section 9 left the event_id algorithm open. Contract v1.0.0 pins
+SPK-03 section 9 left the event_id algorithm open. Contract v1.1.0 pins
 ULID (Crockford base32, 26 characters, 48-bit millisecond timestamp plus
 80 random bits). Uniqueness is asserted as ``probe_id + event_id``; Kafka
 delivery may duplicate an id and consumers dedupe on that key.

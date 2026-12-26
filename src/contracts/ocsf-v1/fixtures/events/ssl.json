@@ -2,7 +2,7 @@
   "probe_id": "probe-01",
   "source": "zeek",
   "event_type": "zeek.ssl",
-  "event_version": "1.0.0",
+  "event_version": "1.1.0",
   "event_id": "01J00000000000000000000003",
   "observed_at": "2026-12-25T12:34:56.789Z",
   "community_id": "1:abcdef",
@@ -40,8 +40,6 @@
       "sni": "example.test",
       "version": "TLSv1.3",
       "cipher": "TLS_AES_128_GCM_SHA256",
-      "ja3_hash": "e7d705a3286e19ea42f587b344ee6865",
-      "ja3s_hash": "f4febc55ea12b31ae17cfb7e614afda8",
       "certificate": {
         "subject": "CN=example.test",
         "issuer": "CN=Test CA"
@@ -49,13 +47,16 @@
     },
     "probe": {
       "tls": {
-        "validation_status": "ok"
+        "validation_status": "ok",
+        "curve": "x25519",
+        "resumed": false,
+        "established": true,
+        "next_protocol": "h2",
+        "cert_chain_fps_sha256": [
+          "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+          "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"
+        ]
       }
-    },
-    "unmapped": {
-      "curve": "x25519",
-      "resumed": false,
-      "established": true
     }
   },
   "raw": null

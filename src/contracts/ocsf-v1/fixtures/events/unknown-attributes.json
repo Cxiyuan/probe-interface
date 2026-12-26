@@ -2,7 +2,7 @@
   "probe_id": "probe-01",
   "source": "zeek",
   "event_type": "zeek.conn",
-  "event_version": "1.0.0",
+  "event_version": "1.1.0",
   "event_id": "01J00000000000000000000007",
   "observed_at": "2026-12-25T12:34:56.789Z",
   "community_id": "1:abcdef",

@@ -16,6 +16,7 @@ from support import (
     FALLBACK_CASE,
     MISSING,
     RAW_FIXTURES,
+    fixture_stream,
     flatten,
     is_absent,
     load_json,
@@ -31,56 +32,60 @@ def _leaf_value(document: Any, path: str) -> Any:
 
 
 def test_mapping_partitions_every_source_leaf(fixtures_dir: Path):
-    for stream, (raw_rel, event_rel) in RAW_FIXTURES.items():
+    for fixture, (raw_rel, event_rel) in RAW_FIXTURES.items():
+        stream = fixture_stream(fixture)
         raw = load_json(fixtures_dir / raw_rel)
         expected = load_json(fixtures_dir / event_rel)
         event = map_record(stream, raw, probe_id="probe-01", event_id=expected["event_id"])
         leaves = {path for path, _ in flatten(raw)}
         unmapped = set((event["payload"] or {}).get("unmapped", {}))
         mapped = leaves - unmapped
-        assert unmapped == EXPECTED_UNMAPPED[stream], stream
-        assert mapped == EXPECTED_MAPPED[stream], stream
+        assert unmapped == EXPECTED_UNMAPPED[fixture], fixture
+        assert mapped == EXPECTED_MAPPED[fixture], fixture
         assert event["raw"] is None
 
 
 def test_every_present_source_leaf_reaches_an_output_path(fixtures_dir: Path):
     """Consumed is not enough: a mapped leaf must be visible in the output."""
-    for stream, (raw_rel, event_rel) in RAW_FIXTURES.items():
+    for fixture, (raw_rel, event_rel) in RAW_FIXTURES.items():
+        stream = fixture_stream(fixture)
         raw = load_json(fixtures_dir / raw_rel)
         expected = load_json(fixtures_dir / event_rel)
         event = map_record(stream, raw, probe_id="probe-01", event_id=expected["event_id"])
         unmapped = (event["payload"] or {}).get("unmapped", {})
-        assert set(EXPECTED_OUTPUT[stream]) <= EXPECTED_MAPPED[stream], stream
+        assert set(EXPECTED_OUTPUT[fixture]) <= EXPECTED_MAPPED[fixture], fixture
         for path, value in flatten(raw):
             if is_absent(value) or path in unmapped:
                 continue
-            assert path in EXPECTED_OUTPUT[stream], (
-                f"{stream}:{path} is consumed but has no declared output path"
+            assert path in EXPECTED_OUTPUT[fixture], (
+                f"{fixture}:{path} is consumed but has no declared output path"
             )
-            for target in EXPECTED_OUTPUT[stream][path]:
+            for target in EXPECTED_OUTPUT[fixture][path]:
                 assert resolve_path(event, target) is not MISSING, (
-                    f"{stream}:{path} is not visible at {target}"
+                    f"{fixture}:{path} is not visible at {target}"
                 )
 
 
 def test_unmapped_values_are_verbatim(fixtures_dir: Path):
-    for stream, (raw_rel, event_rel) in RAW_FIXTURES.items():
+    for fixture, (raw_rel, event_rel) in RAW_FIXTURES.items():
+        stream = fixture_stream(fixture)
         raw = load_json(fixtures_dir / raw_rel)
         expected = load_json(fixtures_dir / event_rel)
         event = map_record(stream, raw, probe_id="probe-01", event_id=expected["event_id"])
         unmapped = (event["payload"] or {}).get("unmapped", {})
         for path, value in unmapped.items():
-            assert value == _leaf_value(raw, path), f"{stream}:{path}"
+            assert value == _leaf_value(raw, path), f"{fixture}:{path}"
 
 
 def test_mapped_envelope_fields_are_not_duplicated_in_payload(fixtures_dir: Path):
-    for stream, (raw_rel, event_rel) in RAW_FIXTURES.items():
+    for fixture, (raw_rel, event_rel) in RAW_FIXTURES.items():
+        stream = fixture_stream(fixture)
         raw = load_json(fixtures_dir / raw_rel)
         expected = load_json(fixtures_dir / event_rel)
         event = map_record(stream, raw, probe_id="probe-01", event_id=expected["event_id"])
         payload = event["payload"]
         for key in ("community_id", "zeek_uid", "flow_id", "event_id", "probe_id"):
-            assert key not in payload, f"{stream}:{key}"
+            assert key not in payload, f"{fixture}:{key}"
         connection_info = payload.get("connection_info", {})
         assert "community_id" not in connection_info
         assert "community_uid" not in connection_info
@@ -123,6 +128,8 @@ def test_http_body_length_stays_traceable_without_status_code(fixtures_dir: Path
     payload = event["payload"]
     assert "http_response" not in payload
     assert payload["unmapped"]["response_body_len"] == 42
+    assert payload["unmapped"]["status_msg"] == "OK"
+    assert payload["unmapped"]["content_type"] == "text/plain"
     result = validate_event(event, topic="probe.zeek.v1")
     assert result.ok
     assert "payload.unmapped.present" in result.codes()

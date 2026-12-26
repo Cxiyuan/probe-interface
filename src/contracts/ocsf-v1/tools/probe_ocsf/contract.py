@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 CONTRACT_DIR = Path(__file__).resolve().parents[2]
-CONTRACT_VERSION = "1.0.0"
+CONTRACT_VERSION = "1.1.0"
 OCSF_VERSION = "1.10.0"
-EVENT_VERSION = "1.0.0"
+EVENT_VERSION = "1.1.0"
 
 ZEEK_TOPIC = "probe.zeek.v1"
 SURICATA_TOPIC = "probe.suricata.alert.v1"

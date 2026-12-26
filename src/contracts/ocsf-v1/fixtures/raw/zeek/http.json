@@ -12,12 +12,21 @@
   "method": "POST",
   "host": "example.test",
   "uri": "/a?x=1",
+  "version": "1.1",
   "referrer": null,
   "user_agent": "curl/8",
   "request_body_len": 3,
   "response_body_len": 42,
   "status_code": 200,
   "status_msg": "OK",
+  "username": "alice",
+  "orig_fuids": ["FREQ1"],
+  "resp_fuids": ["FRESP1"],
+  "headers": {
+    "Host": "example.test",
+    "User-Agent": "curl/8"
+  },
+  "content_type": "text/plain",
   "resp_mime_types": ["text/plain"],
   "community_id": "1:abcdef"
 }

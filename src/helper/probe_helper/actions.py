@@ -16,6 +16,9 @@
   只回 ``probe_version=null`` + ``probe_error``（DESIGN §14.1）。stdout 与 stderr
   走同一条“先按行脱敏、再截断”的路径（版本字符串也可能带 token），且用更短的
   超时预算（``min(subprocess_timeout, 3s)``），避免 BFF 的 10s 读超时先到。
+  响应里的 ``apply_enabled``/``restart_enabled``/``upgrade_enabled`` 只是开关的
+  **只读快照**（来自 ``Actions`` 的构造参数）：不新增权限、不改 501 判定，BFF 用它
+  画能力矩阵，而不是靠“socket 在不在”猜。
 * ``upgrade.probe`` 本期是**骨架**：先做入参/路径/校验和/大小校验（错误码可测），
   全部通过后才回 ``501``；不下载、不替换、不执行 artifact，也不读 artifact 内容
   （sha256 只校验格式；与 root-owned allowlist 的比对属于实现阶段，DESIGN §14）。
@@ -428,6 +431,10 @@ class Actions:
             "probe_error": probe_error,
             "socket": self._socket_path,
             "actions": list(self.actions),
+            # 开关的只读快照（与 --check 顶层的同名字段同源）：BFF 能力矩阵据此
+            # 显示“写配置/重启”是否开放，不新增任何权限（§14.1）。
+            "apply_enabled": self._allow_config_apply,
+            "restart_enabled": self._allow_restart,
             "upgrade_enabled": self._allow_upgrade,
         }
 

@@ -26,7 +26,7 @@ from probe_helper.actions import (
     Actions,
 )
 from probe_helper.errors import InvalidParamsError, PathNotAllowedError, UnsupportedError
-from probe_helper.settings import MAX_ARTIFACT_BYTES, UPDATES_DIR
+from probe_helper.settings import MAX_ARTIFACT_BYTES, UPDATES_DIR, Settings
 from probe_helper.upgrade import (
     ALLOWLIST_NAME,
     allowlist_path,
@@ -108,6 +108,8 @@ def test_version_reports_the_full_inventory(runner: FakeRunner) -> None:
         "probe_error",
         "socket",
         "actions",
+        "apply_enabled",
+        "restart_enabled",
         "upgrade_enabled",
     }
     assert result["helper_version"] == __version__
@@ -116,7 +118,43 @@ def test_version_reports_the_full_inventory(runner: FakeRunner) -> None:
     assert result["probe_error"] is None
     assert result["socket"] == SOCKET_PATH
     assert result["actions"] == [spec.name for spec in SPECS]
+    # 默认值（Settings 的默认）：写路径开着、重启与升级关着。
+    assert result["apply_enabled"] is True
+    assert result["restart_enabled"] is False
     assert result["upgrade_enabled"] is False
+
+
+def test_version_reports_the_capability_switches_from_the_settings(
+    runner: FakeRunner,
+) -> None:
+    """BFF 能力矩阵的来源：开关值必须**如实回显**，而不是靠 socket 是否存在猜。"""
+
+    result = make_actions(runner, allow_config_apply=False, allow_restart=True).invoke(
+        "version", {}
+    )
+
+    assert result["apply_enabled"] is False
+    assert result["restart_enabled"] is True
+    assert result["upgrade_enabled"] is False
+    # 只读：除了固定的 probe --version 之外没有别的子进程（不会因开关变化去调
+    # systemctl，也不会写盘）。
+    assert [call.argv for call in runner.calls] == [[PROBE_BIN, "--version"]]
+
+
+def test_version_reflects_the_env_overrides(runner: FakeRunner) -> None:
+    """`HELPER_ALLOW_CONFIG_APPLY`/`HELPER_ALLOW_RESTART` → Settings → version 回显。"""
+
+    settings = Settings.from_env(
+        {"HELPER_ALLOW_CONFIG_APPLY": "0", "HELPER_ALLOW_RESTART": "1"}
+    )
+    result = make_actions(
+        runner,
+        allow_config_apply=settings.allow_config_apply,
+        allow_restart=settings.allow_restart,
+    ).invoke("version", {})
+
+    assert result["apply_enabled"] is False
+    assert result["restart_enabled"] is True
 
 
 def test_version_uses_the_fixed_probe_argv(runner: FakeRunner) -> None:

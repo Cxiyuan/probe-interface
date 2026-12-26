@@ -731,19 +731,26 @@ def check_community_ids(records):
                   f"conn {uid} partition key {wrapper.get('key')!r} is not "
                   "the community_id")
             conn_ids[uid] = community_id
-            continue
 
-        if event_type in FLOW_STREAMS:
-            uid = view.get("uid")
-            check(isinstance(uid, str) and uid in conn_ids,
-                  f"{event_type} record uid {uid!r} has no conn envelope")
-            community_id = envelope.get("community_id")
-            check(community_id == conn_ids[uid],
-                  f"{event_type} uid {uid} community_id {community_id!r} != "
-                  f"conn community_id {conn_ids[uid]!r}")
-            check(wrapper.get("key") == community_id,
-                  f"{event_type} uid {uid} partition key "
-                  f"{wrapper.get('key')!r} is not the community_id")
+    # Second pass: conn.log is written at connection_state_remove, after the
+    # per-transaction http/ssl/dns logs, so a flow record can reach the sink
+    # before its conn envelope. Compare only once every uid is known.
+    for wrapper in records:
+        envelope = wrapper["value"]
+        event_type = envelope.get("event_type")
+        if event_type not in FLOW_STREAMS:
+            continue
+        view = record_view(envelope)
+        uid = view.get("uid")
+        check(isinstance(uid, str) and uid in conn_ids,
+              f"{event_type} record uid {uid!r} has no conn envelope")
+        community_id = envelope.get("community_id")
+        check(community_id == conn_ids[uid],
+              f"{event_type} uid {uid} community_id {community_id!r} != "
+              f"conn community_id {conn_ids[uid]!r}")
+        check(wrapper.get("key") == community_id,
+              f"{event_type} uid {uid} partition key "
+              f"{wrapper.get('key')!r} is not the community_id")
 
     check(counts == STREAM_ENVELOPES,
           f"unexpected M1 pcap stream distribution: {counts!r}, "

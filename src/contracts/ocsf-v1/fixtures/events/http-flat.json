@@ -34,7 +34,7 @@
       "port": 80
     },
     "connection_info": {
-      "protocol_num": 6
+      "protocol_num": null
     },
     "http_request": {
       "http_method": "POST",

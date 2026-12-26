@@ -2,6 +2,7 @@ import { BrowserRouter, Link, Route, Routes } from "react-router"
 
 import { AppShell } from "@/components/app-shell"
 import { RequireAuth } from "@/components/require-auth"
+import { UnauthorizedBridge } from "@/components/unauthorized-bridge"
 import { Button } from "@/components/ui/button"
 import {
   Empty,
@@ -37,6 +38,8 @@ function NotFoundPage() {
 export default function App() {
   return (
     <BrowserRouter>
+      {/* 401 全局处理：必须在 Router 内注册，才能拿到 navigate。 */}
+      <UnauthorizedBridge />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route

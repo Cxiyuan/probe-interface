@@ -1,6 +1,13 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 
-import { ApiError, apiFetch } from "@/api/client"
+import {
+  ApiError,
+  apiFetch,
+  getCsrfToken,
+  setCsrfToken,
+  setUnauthorizedHandler,
+} from "@/api/client"
+import type { UnauthorizedInfo } from "@/api/client"
 import { mockFetch } from "@/test/fetch-mock"
 
 /** 断言 promise 以 ApiError 拒绝，并把错误实例交给调用方继续检查。 */
@@ -118,5 +125,105 @@ describe("apiFetch 的 2xx 响应校验", () => {
     expect(error.status).toBe(409)
     expect(error.code).toBe("helper_error")
     expect(error.detail).toEqual({ helper_code: "apply_busy" })
+  })
+})
+
+const expiredSession = {
+  status: 401,
+  body: { error: { code: "unauthorized", message: "会话已失效" } },
+}
+
+afterEach(() => {
+  // 模块级状态（handler/CSRF/“已通知”标记）不能串到下一个用例。
+  setUnauthorizedHandler(null)
+  setCsrfToken(null)
+})
+
+/**
+ * 全局 401：`apiFetch` 只负责通知“会话失效”，清理与跳转由 Router 内的
+ * `UnauthorizedBridge` 完成；调用方仍然拿到 ApiError 用于就地展示。
+ */
+describe("apiFetch 的全局 401 处理", () => {
+  it("401 触发一次全局处理，同时照常把 ApiError 抛给调用方", async () => {
+    const seen: UnauthorizedInfo[] = []
+    setUnauthorizedHandler((info) => seen.push(info))
+    mockFetch({ "/api/ui/v1/rules": expiredSession })
+
+    const error = await captureError(apiFetch("/rules"))
+    expect(error.status).toBe(401)
+    expect(error.code).toBe("unauthorized")
+    // 并发/重试的第二个 401 不应该再 navigate 一次。
+    await expect(apiFetch("/rules")).rejects.toBeInstanceOf(ApiError)
+
+    expect(seen).toEqual([{ path: "/rules", code: "unauthorized" }])
+  })
+
+  it("重新拿到 CSRF（登录成功）后，下一次 401 会重新触发", async () => {
+    const seen: UnauthorizedInfo[] = []
+    setUnauthorizedHandler((info) => seen.push(info))
+    mockFetch({ "/api/ui/v1/config": expiredSession })
+
+    await expect(apiFetch("/config")).rejects.toBeInstanceOf(ApiError)
+    // 处理器清掉 CSRF；登录成功后再写入非空 token，视为新的会话周期。
+    setCsrfToken(null)
+    setCsrfToken("csrf-after-login")
+    await expect(apiFetch("/config")).rejects.toBeInstanceOf(ApiError)
+
+    expect(seen).toHaveLength(2)
+  })
+
+  it("登录/初始化端点的 401 是凭据错误，不触发全局处理", async () => {
+    const seen: UnauthorizedInfo[] = []
+    setUnauthorizedHandler((info) => seen.push(info))
+    mockFetch({
+      "/api/ui/v1/auth/login": {
+        status: 401,
+        body: {
+          error: { code: "invalid_credentials", message: "口令不正确" },
+        },
+      },
+      "/api/ui/v1/auth/bootstrap": {
+        status: 401,
+        body: { error: { code: "invalid_bootstrap", message: "token 无效" } },
+      },
+    })
+
+    await expect(apiFetch("/auth/login")).rejects.toBeInstanceOf(ApiError)
+    await expect(apiFetch("/auth/bootstrap")).rejects.toBeInstanceOf(ApiError)
+
+    expect(seen).toHaveLength(0)
+  })
+
+  it("非 401 错误不触发全局处理", async () => {
+    const seen: UnauthorizedInfo[] = []
+    setUnauthorizedHandler((info) => seen.push(info))
+    mockFetch({
+      "/api/ui/v1/config/validate": {
+        status: 422,
+        body: { error: { code: "config_invalid", message: "配置校验未通过" } },
+      },
+    })
+
+    await expect(apiFetch("/config/validate")).rejects.toBeInstanceOf(ApiError)
+
+    expect(seen).toHaveLength(0)
+  })
+
+  it("没有注册 handler 时 401 只抛 ApiError", async () => {
+    mockFetch({ "/api/ui/v1/rules": expiredSession })
+
+    await expect(apiFetch("/rules")).rejects.toMatchObject({ status: 401 })
+    expect(getCsrfToken()).toBeNull()
+  })
+
+  it("handler 被注销后不再触发", async () => {
+    const seen: UnauthorizedInfo[] = []
+    setUnauthorizedHandler((info) => seen.push(info))
+    setUnauthorizedHandler(null)
+    mockFetch({ "/api/ui/v1/rules": expiredSession })
+
+    await expect(apiFetch("/rules")).rejects.toBeInstanceOf(ApiError)
+
+    expect(seen).toHaveLength(0)
   })
 })

@@ -626,6 +626,9 @@ def check_cert_ssl_record(records, manifest):
     check(view.get("version") == manifest["tls_version"],
           f"certificate flow version is {view.get('version')!r}, expected "
           f"{manifest['tls_version']!r}; ssl raw: {json.dumps(view)}")
+    check(view.get("established") is True,
+          f"certificate flow never reached TLS established; "
+          f"ssl raw: {json.dumps(view)}")
     log(f"cert ssl raw ({view_name}): {json.dumps(view, sort_keys=True)}")
 
     for field in ("subject", "issuer"):
@@ -1031,7 +1034,14 @@ def main():
                 log("cert zeek: " + line)
         check("PROBE::UDSWriter plugin loaded" in cert_log,
               f"writer plugin did not load for the cert pcap:\n{cert_log}")
+        # All five streams get the probe-uds filter in zeek_init. Zeek creates
+        # the writer backend lazily on the first write, so only conn/ssl can
+        # log "writer attached" for this single-flow capture.
         for stream in ROUTED_STREAMS:
+            check(f"ProbeWriter: {stream} -> PROBE_UDS " in cert_log,
+                  f"writer filter not registered for {stream} on the cert "
+                  f"pcap:\n{cert_log}")
+        for stream in ("conn", "ssl"):
             check(f"PROBE_UDS writer attached: stream={stream} " in cert_log,
                   f"writer did not attach to {stream} for the cert pcap:\n"
                   f"{cert_log}")

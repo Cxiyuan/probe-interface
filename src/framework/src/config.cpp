@@ -235,7 +235,7 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
     }
     if (!only_keys(root,
                    {"capture", "filter", "flow", "store", "dispatch", "spool",
-                    "connector_state", "suricata", "api", "platform", "log"},
+                    "connector_state", "ndpi", "suricata", "api", "platform", "log"},
                    "config", error)) {
         return false;
     }
@@ -542,6 +542,31 @@ bool apply_json(const json& root, AppConfig& config, std::string& error) {
         }
     }
 
+    if (root.contains("ndpi")) {
+        const auto& section = root.at("ndpi");
+        if (!section.is_object()) {
+            error = "config.ndpi must be an object";
+            return false;
+        }
+        if (!only_keys(section, {"enabled", "health_file", "stale_ms"}, "config.ndpi",
+                       error)) {
+            return false;
+        }
+        auto& ndpi = config.api.ndpi;
+        if (!get_bool(section, "enabled", ndpi.enabled, "config.ndpi", error)) {
+            return false;
+        }
+        if (!get_string(section, "health_file", ndpi.health_file, "config.ndpi", error)) {
+            return false;
+        }
+        std::uint64_t stale_ms = ndpi.stale_ms;
+        if (!get_uint(section, "stale_ms", kMinNdpiHealthStaleMs, kMaxNdpiHealthStaleMs,
+                      stale_ms, "config.ndpi", error)) {
+            return false;
+        }
+        ndpi.stale_ms = static_cast<std::uint32_t>(stale_ms);
+    }
+
     if (root.contains("suricata")) {
         const auto& section = root.at("suricata");
         if (!section.is_object()) {
@@ -844,6 +869,35 @@ bool validate_config(const AppConfig& config, std::string& error) {
         error = "connector_state.stale_ms is out of range [" +
                 std::to_string(kMinConnectorStateStaleMs) + ", " +
                 std::to_string(kMaxConnectorStateStaleMs) + "]";
+        return false;
+    }
+    // M2b：nDPI 插件健康文件只读观测；路径校验与 connector_state.state_file 一致。
+    const auto& ndpi = config.api.ndpi;
+    if (ndpi.enabled && ndpi.health_file.empty()) {
+        error = "ndpi.health_file must not be empty when enabled";
+        return false;
+    }
+    if (!ndpi.health_file.empty()) {
+        if (ndpi.health_file.size() > 4096) {
+            error = "ndpi.health_file is too long (max 4096 bytes)";
+            return false;
+        }
+        if (ndpi.health_file.front() != '/') {
+            error = "ndpi.health_file must be an absolute path";
+            return false;
+        }
+        if (has_control_character(ndpi.health_file)) {
+            error = "ndpi.health_file must not contain control characters";
+            return false;
+        }
+        if (ndpi.health_file.back() == '/') {
+            error = "ndpi.health_file must name a file, not a directory";
+            return false;
+        }
+    }
+    if (ndpi.stale_ms < kMinNdpiHealthStaleMs || ndpi.stale_ms > kMaxNdpiHealthStaleMs) {
+        error = "ndpi.stale_ms is out of range [" + std::to_string(kMinNdpiHealthStaleMs) +
+                ", " + std::to_string(kMaxNdpiHealthStaleMs) + "]";
         return false;
     }
     // suricata.enabled=true 但 spool.handoff_enabled=false 是允许的配置组合：
@@ -1190,6 +1244,9 @@ bool config_to_json(const AppConfig& config, std::string& out, std::string& erro
         root["connector_state"]["state_file"] = config.api.connector_state.state_file;
         root["connector_state"]["stale_ms"] = config.api.connector_state.stale_ms;
         root["connector_state"]["control_business"] = config.api.connector_state.control_business;
+        root["ndpi"]["enabled"] = config.api.ndpi.enabled;
+        root["ndpi"]["health_file"] = config.api.ndpi.health_file;
+        root["ndpi"]["stale_ms"] = config.api.ndpi.stale_ms;
         root["suricata"]["enabled"] = config.api.suricata.enabled;
         for (std::size_t i = 0; i < kEngineCount; ++i) {
             const auto engine = static_cast<Engine>(i);

@@ -74,6 +74,40 @@ jobs:
             zeek-ndpi:ci 2>&1 | tee m1.log
           grep -Fq 'NDPI::Zeek plugin loaded' m1.log
           grep -Fq 'NDPI::Zeek M1 pcap assertions passed' m1.log
+      - name: Verify nDPI plugin health file (M2b)
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "${out}"' EXIT
+          docker run --rm --entrypoint /bin/sh \
+            -v "${out}:/health-out" \
+            zeek-ndpi:ci \
+            /opt/zeek-ndpi/tests/check_ndpi_health.sh /health-out \
+            2>&1 | tee ndpi-health.log
+          grep -Fq 'nDPI plugin health assertions passed' ndpi-health.log
+          # 容器内只依赖 sh/grep；这里用宿主机完整 JSON 解析器做严格校验。
+          python3 - "${out}/ndpi-health.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "rb") as handle:
+              raw = handle.read()
+          assert len(raw) <= 8192, f"health file too large: {len(raw)}"
+          doc = json.loads(raw)
+          assert doc["schema"] == 1, "schema must be 1"
+          assert doc["loaded"] is True, "loaded must be true"
+          assert doc["plugin"] == "NDPI::Zeek", "plugin must be NDPI::Zeek"
+          assert isinstance(doc["plugin_version"], str) and doc["plugin_version"]
+          assert isinstance(doc["ndpi_api_version"], int) and doc["ndpi_api_version"] > 0
+          assert isinstance(doc["ndpi_revision"], str) and doc["ndpi_revision"]
+          assert doc["license_tier"] == "not_for_profit_lgpl"
+          assert isinstance(doc["pid"], int) and doc["pid"] > 0
+          assert isinstance(doc["updated_monotonic_ms"], int)
+          assert doc["updated_monotonic_ms"] > 0
+          with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as handle:
+              boot_id = handle.read().strip()
+          assert doc["boot_id"] == boot_id, "boot_id must match the running kernel"
+          PY
 
   plugin-clang-tidy:
     name: plugin-clang-tidy

@@ -4,6 +4,7 @@ add_library(probe_framework STATIC
     src/config.cpp
     src/connector_state.cpp
     src/logger.cpp
+    src/ndpi_health.cpp
     src/network_system.cpp
     src/packet.cpp
     src/rule_service.cpp

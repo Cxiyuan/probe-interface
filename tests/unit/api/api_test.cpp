@@ -219,6 +219,14 @@ std::string temp_connector_state_path() {
     return path.string();
 }
 
+std::string temp_ndpi_health_path() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("probe-api-ndpi-health-" + std::to_string(::getpid()) + ".json");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    return path.string();
+}
+
 std::int64_t monotonic_ms() {
     struct timespec now {};
     if (::clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -253,6 +261,23 @@ std::string connector_state_json(const std::string& state,
     document["boot_id"] = boot_id;
     document["updated_monotonic_ms"] = updated_monotonic_ms;
     document["reason"] = reason;
+    return document.dump();
+}
+
+std::string ndpi_health_json(const std::string& boot_id,
+                             std::int64_t updated_monotonic_ms, bool loaded = true,
+                             const std::string& plugin = "NDPI::Zeek") {
+    Json document;
+    document["schema"] = 1;
+    document["loaded"] = loaded;
+    document["plugin"] = plugin;
+    document["plugin_version"] = "0.2.0";
+    document["ndpi_api_version"] = 600;
+    document["ndpi_revision"] = "6.0-1a52933";
+    document["license_tier"] = "not_for_profit_lgpl";
+    document["pid"] = 12345;
+    document["boot_id"] = boot_id;
+    document["updated_monotonic_ms"] = updated_monotonic_ms;
     return document.dump();
 }
 
@@ -305,16 +330,22 @@ struct Fixture {
     std::unique_ptr<probe::IApiServer> api;
     int port = 0;
     std::string connector_state_path;
+    std::string ndpi_health_path;
 
     bool start_api(std::size_t max_body_bytes = 4096, std::string token = {},
                    std::string effective_config = {},
                    probe::ConnectorStateConfig connector_state = {},
-                   bool suricata_enabled = false) {
+                   bool suricata_enabled = false,
+                   probe::NdpiHealthConfig ndpi = {}) {
         // 测试默认使用 /tmp 下的独立状态文件，避免依赖宿主机的 /run/probe。
         if (connector_state.state_file == probe::ConnectorStateConfig{}.state_file) {
             connector_state.state_file = temp_connector_state_path();
         }
         connector_state_path = connector_state.state_file;
+        if (ndpi.health_file == probe::NdpiHealthConfig{}.health_file) {
+            ndpi.health_file = temp_ndpi_health_path();
+        }
+        ndpi_health_path = ndpi.health_file;
         std::string error;
         probe::ApiConfig config;
         config.max_body_bytes = max_body_bytes;
@@ -323,6 +354,7 @@ struct Fixture {
         config.capture_interface = "any";
         config.connector_state = std::move(connector_state);
         config.suricata.enabled = suricata_enabled;
+        config.ndpi = std::move(ndpi);
         for (int candidate = 18200; candidate < 18400; ++candidate) {
             config.port = static_cast<std::uint16_t>(candidate);
             std::unique_ptr<probe::IApiServer> server =
@@ -419,6 +451,17 @@ void test_health_and_unknown_routes(Fixture& fixture) {
     CHECK_EQ(body["modules"]["suricata"]["container"].get<std::string>(),
              std::string("not_observed"));
     CHECK_FALSE(body["modules"]["suricata"]["handoff"]["enabled"].get<bool>());
+    // M2b：nDPI 插件健康子对象始终存在；没有健康文件时降级为 unavailable，
+    // 不得把缺失文件说成“插件健康”，也不得改变既有 modules.zeek 字段。
+    CHECK_TRUE(body["modules"]["zeek"].contains("ndpi"));
+    CHECK_TRUE(body["modules"]["zeek"].contains("state"));
+    CHECK_TRUE(body["modules"]["zeek"].contains("local_veth"));
+    CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["enabled"].get<bool>());
+    CHECK_EQ(body["modules"]["zeek"]["ndpi"]["state"].get<std::string>(),
+             std::string("unavailable"));
+    CHECK_FALSE(body["modules"]["zeek"]["ndpi"]["loaded"].get<bool>());
+    CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["stale"].get<bool>());
+    CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["plugin_version"].is_null());
     // FEAT-06b：顶层 business 与 stats 同形状；默认快照（测试未发布）为 stopped。
     CHECK_TRUE(body.contains("business"));
     CHECK_EQ(body["business"]["state"].get<std::string>(), std::string("stopped"));
@@ -1028,6 +1071,280 @@ void test_connector_state_invalid_utf8_path() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// M2b：nDPI 插件健康文件全状态矩阵。任何情况下健康端点都 200；缺失/非法/过期
+// 只降级，绝不把缺失文件说成“插件健康”。stats/engines 与 health 同源同形状。
+void test_ndpi_health_file_states() {
+    Fixture fixture;
+    if (!fixture.start_api()) {
+        return;
+    }
+    const std::string boot_id = current_boot_id();
+    CHECK_TRUE(!boot_id.empty());
+    std::error_code ec;
+
+    const auto observe_health = [&fixture]() {
+        const Response health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        return parse_body(health);
+    };
+    const auto observe_ndpi = [&observe_health]() {
+        const Json body = observe_health();
+        return body["modules"]["zeek"]["ndpi"];
+    };
+
+    // 1) 文件缺失：unavailable（插件未部署/未启动），不是“插件健康”。
+    Json ndpi = observe_ndpi();
+    CHECK_TRUE(ndpi["enabled"].get<bool>());
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unavailable"));
+    CHECK_FALSE(ndpi["loaded"].get<bool>());
+    CHECK_TRUE(ndpi["stale"].get<bool>());
+    CHECK_TRUE(ndpi["plugin_version"].is_null());
+    CHECK_TRUE(ndpi["ndpi_api_version"].is_null());
+    CHECK_TRUE(ndpi["ndpi_revision"].is_null());
+    CHECK_TRUE(ndpi["license_tier"].is_null());
+    CHECK_TRUE(ndpi["age_ms"].is_null());
+    CHECK_TRUE(ndpi["checked_at_ms"].get<std::int64_t>() > 0);
+    CHECK_TRUE(!ndpi["detail"].get<std::string>().empty());
+
+    // 2) 合法且新鲜：loaded=true，字段透出。
+    write_text_file(fixture.ndpi_health_path, ndpi_health_json(boot_id, monotonic_ms()));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("loaded"));
+    CHECK_TRUE(ndpi["loaded"].get<bool>());
+    CHECK_FALSE(ndpi["stale"].get<bool>());
+    CHECK_EQ(ndpi["plugin_version"].get<std::string>(), std::string("0.2.0"));
+    CHECK_EQ(ndpi["ndpi_api_version"].get<int>(), 600);
+    CHECK_EQ(ndpi["ndpi_revision"].get<std::string>(), std::string("6.0-1a52933"));
+    CHECK_EQ(ndpi["license_tier"].get<std::string>(), std::string("not_for_profit_lgpl"));
+    CHECK_TRUE(ndpi["age_ms"].get<std::int64_t>() >= 0);
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("fresh") != std::string::npos);
+
+    // stats.ndpi 与 engines[].ndpi 必须与 health 同源。
+    const Json stats_body = parse_body(request(fixture, "GET", "/api/v1/stats"));
+    CHECK_TRUE(stats_body.contains("ndpi"));
+    CHECK_EQ(stats_body["ndpi"]["state"].get<std::string>(), std::string("loaded"));
+    CHECK_TRUE(stats_body["ndpi"]["loaded"].get<bool>());
+    CHECK_EQ(stats_body["ndpi"]["ndpi_api_version"].get<int>(), 600);
+    const Json engines_body = parse_body(request(fixture, "GET", "/api/v1/engines"));
+    CHECK_EQ(engines_body["engines"].size(), static_cast<std::size_t>(1));
+    CHECK_EQ(engines_body["engines"][0]["engine"].get<std::string>(), std::string("zeek"));
+    CHECK_TRUE(engines_body["engines"][0].contains("veth"));
+    CHECK_TRUE(engines_body["engines"][0].contains("ndpi"));
+    CHECK_EQ(engines_body["engines"][0]["ndpi"]["state"].get<std::string>(),
+             std::string("loaded"));
+    CHECK_TRUE(engines_body["engines"][0]["ndpi"]["loaded"].get<bool>());
+
+    // 3) 过期：stale（loaded 必须为 false，避免把旧心跳当作健康）。
+    const std::int64_t old_ms =
+        monotonic_ms() > 60000 ? monotonic_ms() - 60000 : 1;
+    write_text_file(fixture.ndpi_health_path, ndpi_health_json(boot_id, old_ms));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("stale"));
+    CHECK_FALSE(ndpi["loaded"].get<bool>());
+    CHECK_TRUE(ndpi["stale"].get<bool>());
+    CHECK_TRUE(ndpi["age_ms"].get<std::int64_t>() >= 59000);
+    CHECK_EQ(ndpi["plugin_version"].get<std::string>(), std::string("0.2.0"));
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("stale") != std::string::npos);
+
+    // 4) 未来时间：unknown。
+    write_text_file(fixture.ndpi_health_path,
+                    ndpi_health_json(boot_id, monotonic_ms() + 60000));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("future") != std::string::npos);
+    CHECK_TRUE(ndpi["age_ms"].is_null());
+
+    // 5) boot_id 不匹配（重启后的旧文件）：unknown，不采信 monotonic 时间。
+    write_text_file(fixture.ndpi_health_path,
+                    ndpi_health_json("different-boot", monotonic_ms()));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("boot_id") != std::string::npos);
+    CHECK_TRUE(ndpi["age_ms"].is_null());
+    CHECK_EQ(ndpi["plugin_version"].get<std::string>(), std::string("0.2.0"));
+
+    // 6) 非法 JSON。
+    write_text_file(fixture.ndpi_health_path, "not-json\n");
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+    CHECK_FALSE(ndpi["loaded"].get<bool>());
+    CHECK_TRUE(ndpi["stale"].get<bool>());
+    CHECK_TRUE(ndpi["plugin_version"].is_null());
+    CHECK_TRUE(!ndpi["detail"].get<std::string>().empty());
+
+    // 7) raw NUL 后缀：合法 JSON + NUL + 垃圾必须整份拒绝。
+    {
+        std::string payload = ndpi_health_json(boot_id, monotonic_ms());
+        payload.push_back('\0');
+        payload += "garbage";
+        write_text_file(fixture.ndpi_health_path, payload);
+        ndpi = observe_ndpi();
+        CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+        CHECK_TRUE(ndpi["detail"].get<std::string>().find("NUL") != std::string::npos);
+    }
+
+    // 8) raw 非法 UTF-8（revision 内)：lexer 在 parse 阶段拒绝整份文档。
+    {
+        std::string payload = ndpi_health_json(boot_id, monotonic_ms());
+        const std::string marker = "6.0-1a52933";
+        const auto position = payload.find(marker);
+        CHECK_TRUE(position != std::string::npos);
+        if (position != std::string::npos) {
+            std::string invalid = "bad";
+            invalid.push_back(static_cast<char>(0xff));
+            invalid.push_back(static_cast<char>(0xfe));
+            payload.replace(position, marker.size(), invalid);
+            write_text_file(fixture.ndpi_health_path, payload);
+            ndpi = observe_ndpi();
+            CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+            CHECK_TRUE(ndpi["plugin_version"].is_null());
+            CHECK_TRUE(ndpi["ndpi_revision"].is_null());
+            CHECK_TRUE(!ndpi["detail"].get<std::string>().empty());
+        }
+    }
+
+    // 9) 深嵌套（>32 层）。
+    {
+        std::string payload;
+        payload.append(40, '[');
+        payload.append(40, ']');
+        write_text_file(fixture.ndpi_health_path, payload);
+        ndpi = observe_ndpi();
+        CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+        CHECK_TRUE(ndpi["detail"].get<std::string>().find("nesting") != std::string::npos);
+    }
+
+    // 10) 8192/8193 字节边界：恰好 8192 可接受，8193 起降级。
+    {
+        std::string payload = ndpi_health_json(boot_id, monotonic_ms());
+        CHECK_TRUE(payload.size() < 8192);
+        payload.resize(8192, ' ');
+        write_text_file(fixture.ndpi_health_path, payload);
+        ndpi = observe_ndpi();
+        CHECK_EQ(ndpi["state"].get<std::string>(), std::string("loaded"));
+
+        payload.resize(8193, ' ');
+        write_text_file(fixture.ndpi_health_path, payload);
+        ndpi = observe_ndpi();
+        CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+        CHECK_TRUE(ndpi["detail"].get<std::string>().find("8192") != std::string::npos);
+    }
+
+    // 11) 插件名不匹配：拒绝，避免误读其它插件的健康文件。
+    write_text_file(fixture.ndpi_health_path,
+                    ndpi_health_json(boot_id, monotonic_ms(), true, "PROBE::UDSWriter"));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("plugin") != std::string::npos);
+
+    // 12) 缺字段：unknown。
+    {
+        Json document = Json::parse(ndpi_health_json(boot_id, monotonic_ms()));
+        document.erase("license_tier");
+        write_text_file(fixture.ndpi_health_path, document.dump());
+        ndpi = observe_ndpi();
+        CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unknown"));
+        CHECK_TRUE(ndpi["detail"].get<std::string>().find("license_tier") !=
+                   std::string::npos);
+    }
+
+    // 13) 文件声明 loaded=false 且新鲜：unloaded（可信但未加载）。
+    write_text_file(fixture.ndpi_health_path,
+                    ndpi_health_json(boot_id, monotonic_ms(), false));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unloaded"));
+    CHECK_FALSE(ndpi["loaded"].get<bool>());
+    CHECK_FALSE(ndpi["stale"].get<bool>());
+    CHECK_EQ(ndpi["plugin_version"].get<std::string>(), std::string("0.2.0"));
+    CHECK_TRUE(ndpi["detail"].get<std::string>().find("not loaded") != std::string::npos);
+
+    // 13b) loaded=false 但文件过期：先按心跳新鲜度降级为 stale，不把旧记录
+    // 说成“插件明确未加载”。
+    write_text_file(fixture.ndpi_health_path,
+                    ndpi_health_json(boot_id, old_ms, false));
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("stale"));
+    CHECK_FALSE(ndpi["loaded"].get<bool>());
+    CHECK_TRUE(ndpi["stale"].get<bool>());
+
+    // 14) 文件再次缺失：回到 unavailable。
+    std::filesystem::remove(fixture.ndpi_health_path, ec);
+    ndpi = observe_ndpi();
+    CHECK_EQ(ndpi["state"].get<std::string>(), std::string("unavailable"));
+    CHECK_TRUE(ndpi["stale"].get<bool>());
+}
+
+void test_ndpi_health_disabled_and_path_errors() {
+    // 显式关闭观测：disabled，不读取任何文件。
+    {
+        Fixture fixture;
+        probe::NdpiHealthConfig ndpi;
+        ndpi.enabled = false;
+        ndpi.health_file.clear();
+        if (!fixture.start_api(4096, "", "", {}, false, ndpi)) {
+            return;
+        }
+        const Response health = request(fixture, "GET", "/api/v1/health");
+        CHECK_EQ(health.status, 200);
+        const Json body = parse_body(health);
+        CHECK_FALSE(body["modules"]["zeek"]["ndpi"]["enabled"].get<bool>());
+        CHECK_EQ(body["modules"]["zeek"]["ndpi"]["state"].get<std::string>(),
+                 std::string("disabled"));
+        CHECK_FALSE(body["modules"]["zeek"]["ndpi"]["loaded"].get<bool>());
+        CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["stale"].get<bool>());
+        CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["detail"].get<std::string>().find(
+                       "disabled") != std::string::npos);
+    }
+
+    // 路径是目录：unavailable（非普通文件），端点不失败。
+    {
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("probe-api-ndpi-dir-" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        Fixture fixture;
+        probe::NdpiHealthConfig ndpi;
+        ndpi.health_file = dir.string();
+        if (fixture.start_api(4096, "", "", {}, false, ndpi)) {
+            const Response health = request(fixture, "GET", "/api/v1/health");
+            CHECK_EQ(health.status, 200);
+            const Json body = parse_body(health);
+            CHECK_EQ(body["modules"]["zeek"]["ndpi"]["state"].get<std::string>(),
+                     std::string("unavailable"));
+            CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["detail"].get<std::string>().find(
+                           "regular") != std::string::npos);
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // FIFO：O_NONBLOCK 打开，不得阻塞 API 线程。
+    {
+        const auto fifo_path = std::filesystem::temp_directory_path() /
+                               ("probe-api-ndpi-fifo-" + std::to_string(::getpid()));
+        const std::string fifo = fifo_path.string();
+        std::error_code ec;
+        std::filesystem::remove(fifo, ec);
+        const int created = ::mkfifo(fifo.c_str(), 0600);
+        CHECK_EQ(created, 0);
+        if (created == 0) {
+            Fixture fixture;
+            probe::NdpiHealthConfig ndpi;
+            ndpi.health_file = fifo;
+            if (fixture.start_api(4096, "", "", {}, false, ndpi)) {
+                const Response health = request(fixture, "GET", "/api/v1/health");
+                CHECK_EQ(health.status, 200);
+                const Json body = parse_body(health);
+                CHECK_EQ(body["modules"]["zeek"]["ndpi"]["state"].get<std::string>(),
+                         std::string("unavailable"));
+                CHECK_TRUE(body["modules"]["zeek"]["ndpi"]["detail"].get<std::string>().find(
+                               "regular") != std::string::npos);
+            }
+            std::filesystem::remove(fifo, ec);
+        }
+    }
+}
+
 void test_rule_crud(Fixture& fixture) {
     const Response empty = request(fixture, "GET", "/api/v1/filters");
     CHECK_EQ(empty.status, 200);
@@ -1469,6 +1786,8 @@ int main() {
     test_connector_state_read_failure();
     test_connector_state_fifo();
     test_connector_state_invalid_utf8_path();
+    test_ndpi_health_file_states();
+    test_ndpi_health_disabled_and_path_errors();
     test_lifecycle();
 
     if (g_failures != 0) {

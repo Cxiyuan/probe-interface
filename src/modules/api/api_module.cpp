@@ -21,6 +21,7 @@
 #include "probe/api.hpp"
 #include "probe/connector_state.hpp"
 #include "probe/dispatch.hpp"
+#include "probe/ndpi_health.hpp"
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
 #include "probe/text.hpp"
@@ -192,6 +193,32 @@ Json connector_to_json(const ConnectorObservation& observation) {
     out["age_ms"] = observation.has_age ? Json(observation.age_ms) : Json(nullptr);
     out["reason"] = observation.has_reason ? Json(observation.reason) : Json(nullptr);
     out["detail"] = sanitize_utf8(observation.detail, kMaxDetailBytes);
+    return out;
+}
+
+// modules.zeek.ndpi（M2b）：Zeek 容器内 NDPI::Zeek 插件写的健康文件观测。
+// 与 stats.ndpi、engines[].ndpi 同源同形状；`loaded` 只在文件新鲜且插件声明
+// loaded=true 时为 true，stale/unknown/unavailable 一律 false（避免把过期心跳
+// 当作“插件健康”）。probe 不探活 Zeek 进程/容器。
+Json ndpi_to_json(const NdpiHealthObservation& observation) {
+    Json out;
+    out["enabled"] = observation.enabled;
+    out["state"] = observation.state;
+    out["loaded"] = observation.loaded;
+    out["stale"] = observation.stale;
+    out["plugin_version"] = observation.plugin_version.empty()
+                                ? Json(nullptr)
+                                : Json(observation.plugin_version);
+    out["ndpi_api_version"] = observation.has_ndpi_api_version
+                                  ? Json(observation.ndpi_api_version)
+                                  : Json(nullptr);
+    out["ndpi_revision"] =
+        observation.ndpi_revision.empty() ? Json(nullptr) : Json(observation.ndpi_revision);
+    out["license_tier"] =
+        observation.license_tier.empty() ? Json(nullptr) : Json(observation.license_tier);
+    out["age_ms"] = observation.has_age ? Json(observation.age_ms) : Json(nullptr);
+    out["detail"] = sanitize_utf8(observation.detail, kMaxDetailBytes);
+    out["checked_at_ms"] = observation.checked_at_ms;
     return out;
 }
 
@@ -756,12 +783,30 @@ private:
                     "api: " + sanitize_utf8(observation.audit, kMaxDetailBytes));
     }
 
+    void audit_ndpi_observation(const NdpiHealthObservation& observation) {
+        if (observation.audit.empty()) {
+            return;
+        }
+        const std::int64_t now = clock_ms(CLOCK_MONOTONIC);
+        std::int64_t previous = last_ndpi_audit_ms_.load(std::memory_order_relaxed);
+        if (previous != 0 && now >= previous && now - previous < kConnectorAuditIntervalMs) {
+            return;
+        }
+        if (!last_ndpi_audit_ms_.compare_exchange_strong(previous, now)) {
+            return;
+        }
+        logger_.log(observation.audit_level,
+                    "api: " + sanitize_utf8(observation.audit, kMaxDetailBytes));
+    }
+
     Json modules_to_json(const StatsSnapshot& snapshot) {
         const EngineStatus zeek_status = dispatch_.status(Engine::kZeek);
         const EngineCounters& zeek_counters = snapshot.engines[engine_index(Engine::kZeek)];
         const ConnectorObservation connector =
             observe_connector_state(config_.connector_state);
         audit_connector_observation(connector);
+        const NdpiHealthObservation ndpi = observe_ndpi_health(config_.ndpi);
+        audit_ndpi_observation(ndpi);
 
         Json capture;
         // 兼容性（contract-v1.5.0 纯加法）：`state` 保持 base 语义——进程存活期间
@@ -794,6 +839,8 @@ private:
         zeek["send_errors"] = counter_to_json(zeek_counters.send_errors);
         zeek["unavailable_drops"] = counter_to_json(zeek_counters.unavailable_drops);
         zeek["mtu_errors"] = counter_to_json(zeek_counters.mtu_errors);
+        // M2b 加法：插件健康是独立子对象，不改变既有 `state`（veth 链路）语义。
+        zeek["ndpi"] = ndpi_to_json(ndpi);
 
         Json modules;
         modules["capture"] = std::move(capture);
@@ -1063,10 +1110,17 @@ private:
     void handle_engines(Response& response) {
         Json engines = Json::array();
         std::int64_t earliest = 0;
+        const NdpiHealthObservation ndpi = observe_ndpi_health(config_.ndpi);
+        audit_ndpi_observation(ndpi);
         const Engine order[] = {Engine::kZeek};
         for (const Engine engine : order) {
             const EngineStatus status = dispatch_.status(engine);
-            engines.push_back(engine_status_to_json(engine, status));
+            Json item = engine_status_to_json(engine, status);
+            // M2b 加法：zeek 条目附带插件健康子对象（既有字段不变）。
+            if (engine == Engine::kZeek) {
+                item["ndpi"] = ndpi_to_json(ndpi);
+            }
+            engines.push_back(std::move(item));
             if (status.checked_at_ms != 0 &&
                 (earliest == 0 || status.checked_at_ms < earliest)) {
                 earliest = status.checked_at_ms;
@@ -1113,6 +1167,10 @@ private:
         audit_connector_observation(connector);
         body["connector"] = connector_to_json(connector);
         body["kafka"] = kafka_to_json(connector);
+        // M2b 加法：nDPI 插件健康（与 health.modules.zeek.ndpi 同源同形状）。
+        const NdpiHealthObservation ndpi = observe_ndpi_health(config_.ndpi);
+        audit_ndpi_observation(ndpi);
+        body["ndpi"] = ndpi_to_json(ndpi);
         write_json(response, 200, body);
     }
 
@@ -1122,6 +1180,7 @@ private:
     IDispatch& dispatch_;
     IStats& stats_;
     std::atomic<std::int64_t> last_connector_audit_ms_{0};
+    std::atomic<std::int64_t> last_ndpi_audit_ms_{0};
 
     std::mutex lifecycle_mutex_;
     std::unique_ptr<httplib::Server> server_;

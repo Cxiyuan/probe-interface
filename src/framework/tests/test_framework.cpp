@@ -544,6 +544,9 @@ void test_default_paths_and_root() {
     CHECK(defaults.api.connector_state.state_file == "/run/probe/egress/connector-state.json");
     CHECK(defaults.api.connector_state.stale_ms == 5000);
     CHECK(defaults.api.connector_state.control_business);
+    CHECK(defaults.api.ndpi.enabled);
+    CHECK(defaults.api.ndpi.health_file == "/run/probe/egress/ndpi-health.json");
+    CHECK(defaults.api.ndpi.stale_ms == 5000);
     CHECK(!defaults.api.suricata.enabled);
 
     std::string output;
@@ -568,6 +571,9 @@ void test_default_paths_and_root() {
           "/run/probe/egress/connector-state.json");
     CHECK(parsed.at("connector_state").at("stale_ms") == 5000);
     CHECK(parsed.at("connector_state").at("control_business") == true);
+    CHECK(parsed.at("ndpi").at("enabled") == true);
+    CHECK(parsed.at("ndpi").at("health_file") == "/run/probe/egress/ndpi-health.json");
+    CHECK(parsed.at("ndpi").at("stale_ms") == 5000);
     CHECK(parsed.at("suricata").at("enabled") == false);
     // 默认 JSON 不能多出 token 字段：runtime-verification 做全量默认配置相等断言。
     CHECK(!parsed.at("api").contains("token"));
@@ -1357,6 +1363,120 @@ void test_connector_state_config() {
     std::filesystem::remove_all(data_dir, ec);
 }
 
+void test_ndpi_health_config() {
+    std::error_code ec;
+    const auto data_dir = std::filesystem::current_path() / "probe-framework-ndpi-data";
+    std::filesystem::remove_all(data_dir, ec);
+
+    const auto load = [&](const std::string& name, const std::string& json_text,
+                          probe::AppConfig& loaded, std::string& load_error) {
+        const auto path = write_temp_config(name, json_text);
+        probe::CliOptions options;
+        options.config_path = path.string();
+        options.db_path = (data_dir / "filters.db").string();
+        load_error.clear();
+        const bool ok = probe::load_config(options, loaded, load_error);
+        std::filesystem::remove(path);
+        return ok;
+    };
+
+    probe::AppConfig config;
+    std::string error;
+
+    // --check-config 不读取健康文件、不创建 store 目录（无副作用）。
+    // 必须在任何 load() 之前断言：load_config 会创建 db_path 所在目录。
+    const auto check_path = write_temp_config(
+        "probe-ndpi-check.json",
+        R"json({"capture":{"interface":"any"},"ndpi":{"health_file":"/nonexistent/ndpi-health.json"}})json");
+    error.clear();
+    CHECK(probe::check_config_file(check_path.string(), error));
+    CHECK(error.empty());
+    CHECK(!std::filesystem::exists("/nonexistent/ndpi-health.json"));
+    CHECK(!std::filesystem::exists(data_dir));
+    std::filesystem::remove(check_path);
+
+    // 旧配置（没有 ndpi 段）必须能启动：默认开启观测，缺失文件只让健康降级。
+    CHECK(load("probe-ndpi-defaults.json",
+               R"json({"capture":{"interface":"any"}})json", config, error));
+    CHECK(config.api.ndpi.enabled);
+    CHECK(config.api.ndpi.health_file == "/run/probe/egress/ndpi-health.json");
+    CHECK(config.api.ndpi.stale_ms == 5000);
+
+    // 覆盖值。
+    CHECK(load("probe-ndpi-ok.json",
+               R"json({"capture":{"interface":"any"},"ndpi":{"enabled":true,"health_file":"/tmp/ndpi-health.json","stale_ms":1500}})json",
+               config, error));
+    CHECK(config.api.ndpi.enabled);
+    CHECK(config.api.ndpi.health_file == "/tmp/ndpi-health.json");
+    CHECK(config.api.ndpi.stale_ms == 1500);
+
+    // 关闭观测时不要求 health_file（空字符串允许）。
+    CHECK(load("probe-ndpi-disabled.json",
+               R"json({"capture":{"interface":"any"},"ndpi":{"enabled":false,"health_file":""}})json",
+               config, error));
+    CHECK(!config.api.ndpi.enabled);
+    CHECK(config.api.ndpi.health_file.empty());
+
+    // 范围：stale_ms 必须在 [100, 3600000]。
+    CHECK(load("probe-ndpi-min.json",
+               R"json({"capture":{"interface":"any"},"ndpi":{"stale_ms":100}})json", config,
+               error));
+    CHECK(config.api.ndpi.stale_ms == 100);
+    CHECK(load("probe-ndpi-max.json",
+               R"json({"capture":{"interface":"any"},"ndpi":{"stale_ms":3600000}})json", config,
+               error));
+    CHECK(config.api.ndpi.stale_ms == 3600000);
+    CHECK(!load("probe-ndpi-too-small.json",
+                R"json({"capture":{"interface":"any"},"ndpi":{"stale_ms":99}})json", config,
+                error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-too-large.json",
+                R"json({"capture":{"interface":"any"},"ndpi":{"stale_ms":3600001}})json", config,
+                error));
+    CHECK(!error.empty());
+
+    // 未知键/坏类型/非对象必须被拒绝。
+    CHECK(!load("probe-ndpi-unknown-key.json",
+                R"json({"ndpi":{"file":"/tmp/x.json"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-bad-enabled.json", R"json({"ndpi":{"enabled":"yes"}})json",
+                config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-bad-stale.json", R"json({"ndpi":{"stale_ms":true}})json", config,
+                error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-not-object.json", R"json({"ndpi":true})json", config, error));
+    CHECK(!error.empty());
+
+    // health_file 必须是绝对路径、不能是控制字符/目录。
+    CHECK(!load("probe-ndpi-relative.json",
+                R"json({"ndpi":{"health_file":"relative/health.json"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-directory.json",
+                R"json({"ndpi":{"health_file":"/tmp/health/"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-control.json",
+                R"json({"ndpi":{"health_file":"/tmp/health\n.json"}})json", config, error));
+    CHECK(!error.empty());
+    CHECK(!load("probe-ndpi-empty.json",
+                R"json({"ndpi":{"enabled":true,"health_file":""}})json", config, error));
+    CHECK(!error.empty());
+
+    // 序列化包含新段（默认值与覆盖值都要出现）。
+    probe::AppConfig serialized;
+    serialized.api.ndpi.enabled = false;
+    serialized.api.ndpi.health_file = "/tmp/serialized-ndpi-health.json";
+    serialized.api.ndpi.stale_ms = 2500;
+    std::string output;
+    CHECK(probe::config_to_json(serialized, output, error));
+    const auto parsed = nlohmann::json::parse(output);
+    CHECK(parsed.at("ndpi").at("enabled") == false);
+    CHECK(parsed.at("ndpi").at("health_file") == "/tmp/serialized-ndpi-health.json");
+    CHECK(parsed.at("ndpi").at("stale_ms") == 2500);
+
+    std::filesystem::remove_all(data_dir, ec);
+}
+
 void test_engine_names() {
     CHECK(probe::kEngineCount == static_cast<std::size_t>(1));
     CHECK(std::string(probe::engine_name(probe::Engine::kZeek)) == "zeek");
@@ -1386,6 +1506,7 @@ int main() {
     test_engine_netns_config();
     test_spool_config();
     test_connector_state_config();
+    test_ndpi_health_config();
     test_network_system_sysfs();
     test_veth_mtu_resolution();
     test_rule_service();

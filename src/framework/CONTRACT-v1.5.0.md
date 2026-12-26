@@ -1,8 +1,8 @@
-# probe 控制面契约 contract-v1.5.0（FEAT-06a / FEAT-06b）
+# probe 控制面契约 contract-v1.5.0（FEAT-06a / FEAT-06b / nDPI M2b）
 
-> 范围：FEAT-06a（issue #72 的配置/健康/控制契约基础切片）与 FEAT-06b（Kafka
-> C 态停/恢复 + `modules.suricata` 健康 + 契约增补）。版本字符串仍为
-> `contract-v1.5.0`（只做加法，不升版本）。
+> 范围：FEAT-06a（issue #72 的配置/健康/控制契约基础切片）、FEAT-06b（Kafka
+> C 态停/恢复 + `modules.suricata` 健康 + 契约增补）与 nDPI M2b（`NDPI::Zeek`
+> 插件健康文件观测）。版本字符串仍为 `contract-v1.5.0`（只做加法，不升版本）。
 > 状态：additive（加法）版本；v1.4.0 的端点、字段名与类型全部保留。
 > 决策依据：ADR-0001 D8.1（控制面 contract v1.5.0/BFF 范围）、D12（probe 是传感器）、
 > D13/D8.3（Kafka egress 与故障状态）。本文件不入 `docs/`，只随 `src/` 交付。
@@ -17,7 +17,7 @@
   （`src/manger/tests/test_overview.py`、`ui/src/dev/mock.ts` 等当前写死 v1.4.0），
   需在下一次管理端变更时同步；本 PR 不修改 `src/manger/`、`ui/`。
 
-## 2. 配置：顶层 `connector_state` 与 `suricata` 段
+## 2. 配置：顶层 `connector_state`、`ndpi` 与 `suricata` 段
 
 ```json
 {
@@ -26,6 +26,11 @@
     "state_file": "/run/probe/egress/connector-state.json",
     "stale_ms": 5000,
     "control_business": true
+  },
+  "ndpi": {
+    "enabled": true,
+    "health_file": "/run/probe/egress/ndpi-health.json",
+    "stale_ms": 5000
   },
   "suricata": {"enabled": false}
 }
@@ -37,13 +42,16 @@
 | `connector_state.state_file` | string | `/run/probe/egress/connector-state.json` | 绝对路径、无控制字符、不得以 `/` 结尾、最长 4096 B；`enabled=true` 时不得为空 |
 | `connector_state.stale_ms` | uint | `5000` | `[100, 3600000]` |
 | `connector_state.control_business` | bool | `true` | `false` 时只观测/展示 connector 状态，不执行停/恢复动作 |
+| `ndpi.enabled` | bool | `true` | 关闭时不读取健康文件，健康报 `disabled`；不影响 Zeek 侧插件 |
+| `ndpi.health_file` | string | `/run/probe/egress/ndpi-health.json` | 绝对路径、无控制字符、不得以 `/` 结尾、最长 4096 B；`enabled=true` 时不得为空 |
+| `ndpi.stale_ms` | uint | `5000` | `[100, 3600000]`；插件心跳约 1 s 一次 |
 | `suricata.enabled` | bool | `false` | 表示部署中存在 Suricata sidecar、以 `spool.handoff` 为输入；probe 不启动/不监控容器 |
 
 约束：
 
-- 未知键拒绝（两个新段内与根对象均沿用现有 `only_keys` 校验）。
-- `--check-config` 只解析/校验，不创建目录、不读取状态文件、不建库、不要求 root。
-- `config_to_json`（`--print-config`、`GET /api/v1/config/effective`）包含两个新段；
+- 未知键拒绝（三个新段内与根对象均沿用现有 `only_keys` 校验）。
+- `--check-config` 只解析/校验，不创建目录、不读取状态文件/健康文件、不建库、不要求 root。
+- `config_to_json`（`--print-config`、`GET /api/v1/config/effective`）包含三个新段；
   默认配置生成结果与内置默认值完全一致（CI `runtime-verification` 全量断言）。
 - **不复制** connector 的 Kafka 阈值/凭据配置（仍归 connector 的
   `probe.*`/`kafka.*`/SASL 环境变量）；probe 只观测其状态文件。
@@ -135,6 +143,7 @@ FEAT-02/03 的保留/预算/审计语义。
 | `available` | `state == available` 的布尔快捷方式 |
 | `detail` / `checked_at_ms` | 最近一次 health check 的人读说明与时间（仅诊断） |
 | `sent` / `send_errors` / `unavailable_drops` / `mtu_errors` | `{packets,bytes}` 计数；`mtu_errors` 仍单列，不计入 `send_errors` |
+| `ndpi` | 对象：`NDPI::Zeek` 插件健康（M2b，见 §3.8）。与 veth 链路状态相互独立；`state` 字段语义不受它影响 |
 
 ### 3.5 `modules.connector`（状态文件观测）
 
@@ -252,6 +261,67 @@ FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行�
 | `handoff.errors > 0` | `degraded`（附 `handoff.last_error`） |
 | 其余（业务 running + spool normal + handoff 正常） | `active` |
 
+### 3.8 `modules.zeek.ndpi`（nDPI 插件健康文件观测，M2b）
+
+来源：Zeek 容器内的 `NDPI::Zeek` 插件在 `InitPostScript()` 成功后原子写
+（tmp 0600 + fsync + rename）并在运行期约 1 s 心跳刷新的 JSON 单行文件：
+
+```json
+{"schema":1,"loaded":true,"plugin":"NDPI::Zeek","plugin_version":"0.2.0",
+ "ndpi_api_version":3,"ndpi_revision":"...","license_tier":"not_for_profit_lgpl",
+ "pid":123,"boot_id":"...","updated_monotonic_ms":123456}
+```
+
+示例中的 `ndpi_api_version` 是 `ndpi_get_api_version()` 原值，随 nDPI 构建方式而定
+（nDPI 的 `NDPI_API_VERSION` 由 configure 依据 git 历史计算，浅克隆构建下可能是
+较小的整数）；probe 不做具体值域假设，只要求为 `>0` 的整数并原样透出。
+
+probe 只读该文件；`/api/v1/health.modules.zeek.ndpi`、`/api/v1/stats.ndpi` 与
+`/api/v1/engines[].ndpi` **同源同形状**（每次请求读取一次，不缓存、不伪造）。
+probe 不启动/不监控 Zeek 容器，也不探活 Zeek 进程：该对象只证明“插件最近一次
+成功写出健康记录”，缺失/过期不得被表述为“插件健康”。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | bool | `ndpi.enabled` |
+| `state` | string | `disabled` / `unavailable` / `unknown` / `stale` / `loaded` / `unloaded` |
+| `loaded` | bool | 仅当文件新鲜、来源可信且声明 `loaded=true` 时为 true；stale/unknown/unavailable 一律 false |
+| `plugin_version` | string \| null | 插件版本（如 `0.2.0`） |
+| `ndpi_api_version` | number \| null | `ndpi_get_api_version()` 返回值 |
+| `ndpi_revision` | string \| null | `ndpi_revision()` 返回值（脱敏、≤200 B） |
+| `license_tier` | string \| null | 当前固定 `not_for_profit_lgpl` |
+| `age_ms` | number \| null | 心跳年龄（`CLOCK_MONOTONIC` 差值）；跨 boot/不可判定为 null |
+| `stale` | bool | 是否缺少新鲜可信记录（无文件/过期/非法/禁用均为 true；`unloaded` 为 false） |
+| `detail` | string | probe 侧降级/解析说明（脱敏、≤512 B） |
+| `checked_at_ms` | number | probe 本次观测的 Unix epoch ms（`CLOCK_REALTIME`，不可用时 0） |
+
+判定与降级（自上而下；任何情况健康端点都返回 HTTP 200）：
+
+| 场景 | `state` | `loaded` | `stale` | 说明 |
+| --- | --- | --- | --- | --- |
+| 合法且 `age_ms <= stale_ms`，文件 `loaded=true` | `loaded` | true | false | 采信 |
+| 合法且新鲜，文件 `loaded=false` | `unloaded` | false | false | 插件显式声明未加载 |
+| 文件不存在 | `unavailable` | false | true | 插件未部署/未启动（默认部署常见） |
+| 打开/读取失败、路径不是普通文件（含 FIFO/目录） | `unavailable` | false | true | FIFO 用 `O_NONBLOCK` 打开，不阻塞 API |
+| 文件 > 8192 B、嵌套 > 32 层、非法 JSON、缺字段/类型错误 | `unknown` | false | true | 解析边界（8192 B 本身可接受） |
+| raw NUL 字节（含“合法 JSON + NUL + 垃圾”） | `unknown` | false | true | parse 前拒绝 |
+| 任意位置 raw 非法 UTF-8 | `unknown` | false | true | lexer 整份拒绝，回显字符串为 null |
+| `plugin` 不是 `NDPI::Zeek` | `unknown` | false | true | 拒绝误读其它插件的健康文件 |
+| `age_ms > stale_ms` | `stale` | false | true | 心跳过期；不得当作插件健康 |
+| `updated_monotonic_ms` 在未来 / 本地单调时钟不可用 | `unknown` | false | true | 时钟异常 |
+| `boot_id` 与本机不匹配 / 本机 boot_id 不可读 | `unknown` | false | true | 重启后的旧文件 |
+| `ndpi.enabled=false` | `disabled` | false | true | 显式关闭观测 |
+
+读取边界与 `modules.connector` 共用 `state_file.hpp`：只接受普通文件、
+`O_NONBLOCK`、上限 8 KiB（8192 B 可接受，8193 B 起降级）、parse 前拒绝 raw NUL、
+嵌套深度护栏、`allow_exceptions=false` 解析。读取/解析/过期降级按 30 秒限频写
+warn 审计日志；文件不存在不写日志（避免未部署 nDPI 插件时刷屏）。
+
+部署约束：`ndpi.health_file` 必须与 Zeek 容器写出的路径在 probe 侧可见（同机
+共享 `/run/probe/egress` 或挂载同一目录）；容器内可用环境变量
+`PROBE_NDPI_HEALTH_FILE` 覆盖插件写出路径（空值关闭写出）。probe 不主动创建该
+文件，也不管理 Zeek 容器生命周期。
+
 ## 4. `GET /api/v1/stats`（保留 + 加法）
 
 保留：`uptime_ms`、`captured`、`matched`、`filtered_out`、`accepted`、
@@ -265,6 +335,8 @@ FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行�
   （`state`/`stale`/`epoch`/`updated_at_ms`/`age_ms`/`reason`/`detail`/`last_state`）。
 - `kafka`：与 `health.modules.kafka` 同形状的派生摘要。
 - `spool.handoff`：与 `health.modules.spool.handoff` 同形状（见 §3.3）。
+- `ndpi`：与 `health.modules.zeek.ndpi` **同源同形状**的插件健康摘要（M2b，见 §3.8）；
+  `engines[]` 既有计数器不变，`engines[0].ndpi`（仅 `/api/v1/engines`）同形状。
 
 不把 connector 内部计数器伪造成 probe 计数；stats 只展示控制态与新鲜度。
 
@@ -305,6 +377,12 @@ FEAT-06b 已交付 D8.3 的 C 态动作（动作由 probe 业务控制器执行�
   全状态矩阵、legacy `modules.capture.state`/`modules.flow.state` 在 stopped/starting/
   stopping 下仍固定 `running`（旧客户端兼容）、`modules.suricata` 全状态矩阵、
   `spool.handoff`/`modules.spool.handoff` 同形状（`tests/unit/api/api_test.cpp`）。
+- nDPI 插件健康（M2b）：配置默认/范围/未知键/旧配置/`--check-config` 无副作用/
+  `config_to_json`（`src/framework/tests/test_framework.cpp`）；健康文件合法/缺失/
+  目录/FIFO/8192/8193/非法 JSON/raw NUL/非法 UTF-8/深嵌套/过期/未来时间/boot_id
+  不匹配/插件名不匹配/缺字段/loaded=false/配置关闭，health/stats/engines 同源且
+  始终 200（`tests/unit/api/api_test.cpp`）；Zeek 镜像内真实写出健康文件
+  （`.github/workflows/zeek-ndpi.yml` 新增容器级冒烟）。
 - spool：handoff 链接/失败重试/淘汰后的 gauge 与重启对账不重复计数；worker 异常
   退出后的 stop→start 生命周期与残留队列 drain；淘汰先段后链接（段删除失败不提前
   释放/丢链接，链接删除失败按 orphan 重试记账）（`tests/unit/spool/spool_test.cpp`）。

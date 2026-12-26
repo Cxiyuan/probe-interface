@@ -8,6 +8,8 @@
 // connector/kafka/suricata 控制态）与顶层 business；GET /api/v1/stats 的
 // business/connector/kafka/spool.handoff 摘要；顶层配置段 connector_state
 // （connector 状态文件观测 + 业务控制）与 suricata（sidecar 启用标记）。
+// M2b 加法：modules.zeek.ndpi / stats.ndpi / engines[].ndpi（nDPI 插件健康文件观测）
+// 与顶层配置段 ndpi；contract 版本不变。
 
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +19,7 @@
 
 #include "probe/connector_state.hpp"
 #include "probe/dispatch.hpp"
+#include "probe/ndpi_health.hpp"
 #include "probe/rule.hpp"
 #include "probe/stats.hpp"
 #include "probe/types.hpp"
@@ -46,6 +49,8 @@ struct ApiConfig {
     ConnectorStateConfig connector_state;
     // Suricata sidecar 启用标记（顶层配置段 suricata）；只影响健康展示。
     SuricataConfig suricata;
+    // nDPI Zeek 插件健康文件观测（顶层配置段 ndpi）；只影响健康展示。
+    NdpiHealthConfig ndpi;
     // 运行期字段：由框架填入 capture.interface，仅供健康接口展示；配置文件不解析。
     std::string capture_interface;
 };

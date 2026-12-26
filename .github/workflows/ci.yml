@@ -1069,6 +1069,7 @@ jobs:
             sudo pkill -TERM -x probe 2>/dev/null || true
             sudo pkill -KILL -x probe 2>/dev/null || true
             sudo rm -f /run/probe/egress/connector-state.json 2>/dev/null || true
+            sudo rm -f /run/probe/egress/ndpi-health.json 2>/dev/null || true
             sudo umount /xbits/etc 2>/dev/null || true
             sudo umount /xbits/data 2>/dev/null || true
             sudo rm -rf /xbits
@@ -1171,6 +1172,7 @@ jobs:
           echo "== root startup generates config equal to built-in defaults =="
           sudo rm -rf /xbits
           sudo rm -f /run/probe/egress/connector-state.json 2>/dev/null || true
+          sudo rm -f /run/probe/egress/ndpi-health.json 2>/dev/null || true
           # 日志重定向由 runner 创建，root 进程写入；无需让 sudo 影响重定向。
           # shellcheck disable=SC2024
           sudo timeout --signal=TERM 90s ./build/probe --api 127.0.0.1:18787 \
@@ -1196,7 +1198,7 @@ jobs:
           printf '%s\n' "${health}"
           engines="$(curl -fsS http://127.0.0.1:18787/api/v1/engines)"
           stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
-          jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${engines}" >/dev/null
+          jq -e '.engines | length == 1 and .[0].engine == "zeek" and .[0].ndpi.state == "unavailable"' <<<"${engines}" >/dev/null
           jq -e '.engines | length == 1 and .[0].engine == "zeek"' <<<"${stats}" >/dev/null
           # contract-v1.5.0 加法：health.modules 覆盖各模块；此时没有 connector
           # 状态文件，connector 必须降级为 unavailable 而不是让健康端点失败；
@@ -1217,6 +1219,10 @@ jobs:
             (.modules.spool.state | type) == "string" and
             .modules.spool.handoff.enabled == false and
             (.modules.zeek.state | type) == "string" and
+            .modules.zeek.ndpi.enabled == true and
+            .modules.zeek.ndpi.state == "unavailable" and
+            .modules.zeek.ndpi.loaded == false and
+            .modules.zeek.ndpi.stale == true and
             .modules.connector.state == "unavailable" and
             .modules.connector.stale == true and
             .modules.kafka.state == "unknown" and
@@ -1226,6 +1232,7 @@ jobs:
           ' <<<"${health}" >/dev/null
           jq -e '
             .connector.state == "unavailable" and .kafka.state == "unknown" and
+            .ndpi.state == "unavailable" and .ndpi.stale == true and
             .business.state == "running" and
             .business.control_enabled == true and
             .spool.handoff.enabled == false
@@ -1276,6 +1283,11 @@ jobs:
               "state_file": "/run/probe/egress/connector-state.json",
               "stale_ms": 5000,
               "control_business": true
+            },
+            "ndpi": {
+              "enabled": true,
+              "health_file": "/run/probe/egress/ndpi-health.json",
+              "stale_ms": 5000
             },
             "suricata": {"enabled": false},
             "spool": {
@@ -1404,6 +1416,80 @@ jobs:
             .modules.capture.runtime_state == "running"
           ' <<<"${health}" >/dev/null
           sudo rm -f /run/probe/egress/connector-state.json
+
+          # M2b：nDPI 插件健康文件（与 connector 共享 /run/probe/egress）。
+          # 缺失 -> unavailable；合法 -> loaded；过期/非法 -> 降级，健康端点始终 200。
+          install_ndpi_health() {
+            sudo mkdir -p /run/probe/egress
+            local tmp
+            tmp="$(sudo mktemp /run/probe/egress/.ndpi-health.XXXXXX)"
+            sudo tee "${tmp}" >/dev/null
+            sudo mv -f "${tmp}" /run/probe/egress/ndpi-health.json
+          }
+          write_ndpi_health() {
+            local updated_ms="$1"
+            jq -cn --arg boot_id "${boot_id}" --argjson updated_ms "${updated_ms}" '
+              {schema: 1, loaded: true, plugin: "NDPI::Zeek",
+               plugin_version: "0.2.0", ndpi_api_version: 600,
+               ndpi_revision: "ci-rev", license_tier: "not_for_profit_lgpl",
+               pid: 12345, boot_id: $boot_id,
+               updated_monotonic_ms: $updated_ms}' | install_ndpi_health
+          }
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.zeek.ndpi.state == "unavailable" and
+            .modules.zeek.ndpi.loaded == false and
+            .modules.zeek.ndpi.stale == true and
+            (.modules.zeek.ndpi.detail | length) > 0
+          ' <<<"${health}" >/dev/null
+          write_ndpi_health "$(mono_ms)"
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.zeek.ndpi.enabled == true and
+            .modules.zeek.ndpi.state == "loaded" and
+            .modules.zeek.ndpi.loaded == true and
+            .modules.zeek.ndpi.stale == false and
+            .modules.zeek.ndpi.plugin_version == "0.2.0" and
+            .modules.zeek.ndpi.ndpi_api_version == 600 and
+            .modules.zeek.ndpi.ndpi_revision == "ci-rev" and
+            .modules.zeek.ndpi.license_tier == "not_for_profit_lgpl" and
+            (.modules.zeek.ndpi.age_ms | type) == "number" and
+            (.modules.zeek.ndpi.checked_at_ms | type) == "number"
+          ' <<<"${health}" >/dev/null
+          engines="$(curl -fsS http://127.0.0.1:18787/api/v1/engines)"
+          jq -e '
+            .engines[0].engine == "zeek" and
+            .engines[0].ndpi.state == "loaded" and
+            .engines[0].ndpi.loaded == true
+          ' <<<"${engines}" >/dev/null
+          stats="$(curl -fsS http://127.0.0.1:18787/api/v1/stats)"
+          jq -e '
+            .ndpi.state == "loaded" and .ndpi.loaded == true and
+            .connector.state == "unavailable"
+          ' <<<"${stats}" >/dev/null
+          stale_ndpi_ms="$(mono_ms)"
+          stale_ndpi_ms=$(( stale_ndpi_ms > 60000 ? stale_ndpi_ms - 60000 : 1 ))
+          write_ndpi_health "${stale_ndpi_ms}"
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.zeek.ndpi.state == "stale" and
+            .modules.zeek.ndpi.loaded == false and
+            .modules.zeek.ndpi.stale == true and
+            (.modules.zeek.ndpi.detail | contains("stale"))
+          ' <<<"${health}" >/dev/null
+          printf 'not-json\n' | install_ndpi_health
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.zeek.ndpi.state == "unknown" and
+            .modules.zeek.ndpi.loaded == false and
+            (.modules.zeek.ndpi.detail | length) > 0
+          ' <<<"${health}" >/dev/null
+          sudo rm -f /run/probe/egress/ndpi-health.json
+          health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"
+          jq -e '
+            .modules.zeek.ndpi.state == "unavailable" and
+            .modules.zeek.ndpi.stale == true
+          ' <<<"${health}" >/dev/null
 
           write_connector_state C "$(mono_ms)" "ci_c"
           health="$(curl -fsS http://127.0.0.1:18787/api/v1/health)"

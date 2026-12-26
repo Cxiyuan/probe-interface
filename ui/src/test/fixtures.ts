@@ -3,6 +3,7 @@ import type {
   ConfigDraft,
   ConfigRevision,
   EffectiveConfigResponse,
+  HistoryResponse,
   OverviewResponse,
   SessionResponse,
   SettingsResponse,
@@ -150,8 +151,9 @@ export const configDraftFixture: ConfigDraft = {
   revision: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
   sha256: "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
   size: 168,
-  // 契约里 `DraftResponse.created_at` 是 epoch 毫秒（历史版本才是 ISO 字符串）。
-  created_at: 1_798_192_800_000,
+  // 契约里 `DraftResponse.created_at` 是 Unix 秒（BFF 写 `int(time.time())`），
+  // 历史版本才是 ISO 字符串。这里与 `activeRevisionFixture` 是同一个时刻。
+  created_at: 1_798_192_800,
   content: JSON.stringify(configDocument, null, 2),
 }
 
@@ -575,8 +577,13 @@ export function offlineOverviewFixture(
   }
 }
 
-/** `/stats/history`：一条采样足够让趋势图渲染（组件测试不关心曲线形状）。 */
-export function historyFixture() {
+/**
+ * `/stats/history`：一条采样足够让趋势图渲染（组件测试不关心曲线形状）。
+ * 默认未抽样；要测抽样标识（W32）就传 `sampled`/`stride` 覆盖。
+ */
+export function historyFixture(
+  overrides: Partial<HistoryResponse> = {}
+): HistoryResponse {
   return {
     window_s: 900,
     requested: "15m",
@@ -605,5 +612,6 @@ export function historyFixture() {
         engine_mtu_errors: 0,
       },
     ],
+    ...overrides,
   }
 }

@@ -14,7 +14,8 @@ import type { LogEntry } from "./types"
  *   时统一按“不可用”处理；页面再用 `settings.logs.stream_max/active_streams` 解释
  *   到底是“已达上限”还是“不可用”，并回退到现成的 `GET /logs` 轮询。
  * - **去重回放**：SSE 重连会按 `lines` 回放最近若干条，暂停/恢复也会重连；重复帧
- *   直接丢弃，否则列表会成倍增长。
+ *   直接丢弃，否则列表会成倍增长。去重集合与 `entries` 窗口同宽（有界），
+ *   长连接跑几小时也不会把内存涨爆。
  * - **卸载即关**：effect cleanup 一定 `close()`，不留后台连接（StrictMode 的双挂载
  *   也只会留下一条）。
  *
@@ -118,7 +119,12 @@ const EMPTY_SNAPSHOT: LogsStreamSnapshot = {
 export class LogsStreamClient {
   private state: LogsStreamSnapshot = EMPTY_SNAPSHOT
   private listeners = new Set<() => void>()
-  private seen = new Set<string>()
+  /**
+   * 去重集合：**只保留当前条目窗口**里的 key（Map 插入序 = 到达顺序）。
+   * 无限 `Set` 会随长连接一直涨（每条日志一个 key，几小时就几十万，重连也
+   * 清不掉）；与 `entries` 同步淘汰最老的一条才是有界的。
+   */
+  private seen = new Map<string, true>()
   private connection = 0
 
   /** 稳定引用：`useSyncExternalStore` 要求 subscribe/getSnapshot 不变。 */
@@ -136,10 +142,24 @@ export class LogsStreamClient {
     this.listeners.forEach((listener) => listener())
   }
 
+  /** 记住已接收的 key，并把去重集合裁到与条目窗口一致的长度（至少 1 条）。 */
+  private remember(key: string, maxEntries: number): void {
+    this.seen.set(key, true)
+    const limit = Math.max(1, maxEntries)
+    // 插入序就是从老到新：每次只多一条，通常淘汰一条就够了。
+    while (this.seen.size > limit) {
+      const oldest = this.seen.keys().next()
+      if (oldest.done === true) {
+        return
+      }
+      this.seen.delete(oldest.value)
+    }
+  }
+
   /** 建流并返回清理函数；换流（streamId 变化）时清空旧条目与去重集合。 */
   connect(url: string, streamId: string, maxEntries: number): () => void {
     if (this.state.streamId !== streamId) {
-      this.seen = new Set()
+      this.seen = new Map()
       this.update({
         streamId,
         entries: [],
@@ -198,7 +218,7 @@ export class LogsStreamClient {
         // SSE 重连会按 lines 回放最近若干条：重复帧必须丢弃。
         return
       }
-      this.seen.add(key)
+      this.remember(key, maxEntries)
       const next = [...this.state.entries, entry]
       this.update({
         connected: true,

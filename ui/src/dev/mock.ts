@@ -944,10 +944,17 @@ export const worker = setupWorker(
       request
     )
     if (body.dry_run) {
+      // 与 BFF 对齐：试运行只做形状校验，带 `validation="shape_only"` 与逐条 `shape_ok`，
+      // 不调 probe、不承诺语义可导入。
       return HttpResponse.json({
         dry_run: true,
         count: body.rules.length,
-        results: body.rules.map((_, index) => ({ index, ok: true })),
+        validation: "shape_only",
+        results: body.rules.map((_, index) => ({
+          index,
+          ok: true,
+          shape_ok: true,
+        })),
       })
     }
     let created = 0
@@ -1177,8 +1184,8 @@ export const worker = setupWorker(
       revision,
       sha256: revision,
       size: configByteSize(normalized),
-      // 契约里 `DraftResponse.created_at` 是 epoch 毫秒。
-      created_at: Date.now(),
+      // 契约里 `DraftResponse.created_at` 是 Unix 秒（BFF 写 `int(time.time())`）。
+      created_at: Math.floor(Date.now() / 1000),
       content: normalized,
     }
     configDraft = draft

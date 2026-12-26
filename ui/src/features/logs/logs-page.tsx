@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import {
   CircleAlertIcon,
@@ -54,6 +54,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+
+import { useStickToBottom } from "./auto-scroll"
 
 const LEVEL_ITEMS = [
   { label: "全部级别", value: "all" },
@@ -199,15 +201,9 @@ export function LogsPage() {
     logsQuery.error instanceof ApiError &&
     logsQuery.error.code === "logs_unavailable"
 
-  useEffect(() => {
-    if (!streaming || !autoScroll) {
-      return
-    }
-    const element = scrollRef.current
-    if (element) {
-      element.scrollTop = element.scrollHeight
-    }
-  }, [streaming, autoScroll, streamEntries.length])
+  // 有新条目就贴到底（见 auto-scroll.ts）：不能只看长度，条目窗口满 2000 条后
+  // 长度不再变化。
+  useStickToBottom(scrollRef, streamEntries, streaming && autoScroll)
 
   const startStream = () => {
     setFallback(false)
@@ -511,6 +507,7 @@ export function LogsPage() {
             ) : (
               <div
                 ref={scrollRef}
+                data-testid="logs-stream-scroll"
                 className="max-h-[60vh] overflow-y-auto"
                 onScroll={(event) => {
                   const element = event.currentTarget

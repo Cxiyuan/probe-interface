@@ -394,7 +394,10 @@ export type EffectiveConfigResponse = SchemaOr<
   EffectiveConfigProjection
 >
 
-/** `GET`/`PUT /config/draft` 的响应：契约里的 `DraftResponse`（`created_at` 是 epoch 毫秒）。 */
+/**
+ * `GET`/`PUT /config/draft` 的响应：契约里的 `DraftResponse`。`created_at` 是 **Unix 秒**
+ * （BFF 写的是 `int(time.time())`），不是 epoch 毫秒；历史版本才是 ISO 字符串。
+ */
 export type ConfigDraft = OpOk<"read_draft_api_ui_v1_config_draft_get">
 
 /** `POST /config/validate`：probe 拒绝也是 200，用 `valid=false` 表达。 */

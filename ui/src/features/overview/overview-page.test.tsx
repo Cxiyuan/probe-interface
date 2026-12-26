@@ -317,4 +317,40 @@ describe("OverviewPage contract-v1.5.0", () => {
     expect(document.querySelector("[data-chart]")).not.toBeNull()
     expect(screen.queryByText("暂无采样")).not.toBeInTheDocument()
   })
+
+  // W32：`sampled=true` 的序列是等距子集，必须在趋势图标题旁标出 stride，
+  // 否则用户会把抽稀后的 `count` 当成窗口里的真实条数（QA P1）。
+  it("history.sampled=true 时在标题旁标出「已抽样 stride=N」", async () => {
+    mockFetch({
+      "/api/ui/v1/overview": { body: overviewFixture() },
+      "/api/ui/v1/stats/history": {
+        body: historyFixture({ sampled: true, stride: 12 }),
+      },
+    })
+
+    renderWithProviders(<OverviewPage />)
+
+    expect(await screen.findByText("已抽样 stride=12")).toBeInTheDocument()
+    // 标记与标题同卡片，而不是落到别的统计卡里。
+    const rateCard = screen.getByText("抓包速率").closest("[data-slot=card]")
+    expect(rateCard).not.toBeNull()
+    expect(
+      within(rateCard as HTMLElement).getByText("已抽样 stride=12")
+    ).toBeInTheDocument()
+  })
+
+  it("未抽样时不渲染抽样标记", async () => {
+    mockFetch({
+      "/api/ui/v1/overview": { body: overviewFixture() },
+      "/api/ui/v1/stats/history": { body: historyFixture() },
+    })
+
+    renderWithProviders(<OverviewPage />)
+
+    // 等曲线真正画出来再断言“没有标记”，避免把加载期当未抽样。
+    await waitFor(() =>
+      expect(document.querySelector("[data-chart]")).not.toBeNull()
+    )
+    expect(screen.queryByText(/已抽样/)).not.toBeInTheDocument()
+  })
 })

@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it } from "vitest"
 
@@ -85,5 +85,79 @@ describe("RulesPage", () => {
         dst_port: "any",
       })
     })
+  })
+
+  // W32：`dry_run=true` 时 BFF 只做形状校验、不调 probe，结果文案不能说成
+  // “通过校验”，否则用户会以为试运行通过就等于正式导入能成功。
+  it("试运行结果标为形状校验，不暗示 probe 语义通过", async () => {
+    const fetchMock = mockFetch({
+      "/api/ui/v1/rules": { body: { rules: [], count: 0 } },
+      "/api/ui/v1/rules/import": {
+        body: {
+          dry_run: true,
+          count: 2,
+          validation: "shape_only",
+          results: [
+            { index: 0, ok: true, shape_ok: true },
+            { index: 1, ok: true, shape_ok: true },
+          ],
+        },
+      },
+    })
+
+    renderWithProviders(<RulesPage />, { route: "/rules" })
+    const user = userEvent.setup()
+
+    await user.click(await screen.findByRole("button", { name: "导入" }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.change(within(dialog).getByLabelText("规则 JSON"), {
+      target: {
+        value: JSON.stringify({ schema: "probe.rules/v1", rules: [{}, {}] }),
+      },
+    })
+
+    await user.click(within(dialog).getByRole("button", { name: "试运行" }))
+
+    const note = await within(dialog).findByText(
+      "2 条形状校验通过（probe 语义未校验）"
+    )
+    expect(note).toHaveAttribute("data-validation", "shape_only")
+    // 旧文案“N 条通过校验”不能再出现（它是无保留的承诺）。
+    expect(within(dialog).queryByText(/条通过校验/)).not.toBeInTheDocument()
+    // 请求体不变：仍然是 dry_run=true。
+    const post = fetchMock.mock.calls.find(
+      ([, init]) => init?.method === "POST"
+    )
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({ dry_run: true })
+  })
+
+  it("响应缺 validation（旧 BFF/mock）时用同一句保守文案", async () => {
+    mockFetch({
+      "/api/ui/v1/rules": { body: { rules: [], count: 0 } },
+      "/api/ui/v1/rules/import": {
+        // 没有 validation/shape_ok：宁可少承诺，也不能让文案升级成语义校验。
+        body: {
+          dry_run: true,
+          count: 1,
+          results: [{ index: 0, ok: true }],
+        },
+      },
+    })
+
+    renderWithProviders(<RulesPage />, { route: "/rules" })
+    const user = userEvent.setup()
+
+    await user.click(await screen.findByRole("button", { name: "导入" }))
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.change(within(dialog).getByLabelText("规则 JSON"), {
+      target: { value: JSON.stringify({ rules: [{}] }) },
+    })
+
+    await user.click(within(dialog).getByRole("button", { name: "试运行" }))
+
+    const note = await within(dialog).findByText(
+      "1 条形状校验通过（probe 语义未校验）"
+    )
+    expect(note).toHaveAttribute("data-validation", "unknown")
   })
 })

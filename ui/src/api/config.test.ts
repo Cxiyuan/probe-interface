@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest"
 
 import { ApiError } from "@/api/client"
-import { hasRedactedToken, isApplyBusy, isRevisionConflict } from "@/api/config"
+import {
+  hasRedactedToken,
+  isApplyBusy,
+  isRevisionConflict,
+  revisionTime,
+} from "@/api/config"
+import { formatTime } from "@/lib/format"
 
 /**
  * W27 P2 #7：`revision_conflict` 只能由错误码或 `detail.helper_code` 判定。
@@ -87,5 +93,30 @@ describe("脱敏 token 检测", () => {
     expect(hasRedactedToken(JSON.stringify({ api: { token: null } }))).toBe(
       false
     )
+  })
+})
+
+/**
+ * W32：草稿 `created_at` 的单位是 Unix **秒**（BFF 写 `int(time.time())`），不是 epoch
+ * 毫秒。`revisionTime` 必须两种都认得，且不改变已有展示行为（秒值乘 1000 后格式化）。
+ */
+describe("草稿/历史版本的时间格式化", () => {
+  it("Unix 秒与兼容的毫秒值渲染成同一时刻", () => {
+    const seconds = 1_798_192_800
+    // 秒值必须乘 1000 后再格式化（不能当 1970 年的时间戳）；时区无关断言。
+    expect(revisionTime(seconds)).toBe(formatTime(seconds * 1000))
+    expect(revisionTime(seconds * 1000)).toBe(formatTime(seconds * 1000))
+    expect(revisionTime(seconds)).not.toBe("—")
+  })
+
+  it("ISO 字符串走 formatIso，不按数字处理", () => {
+    expect(revisionTime("2026-12-20T08:00:00Z")).toBe(
+      revisionTime(Date.parse("2026-12-20T08:00:00Z"))
+    )
+  })
+
+  it("缺失值显示占位符", () => {
+    expect(revisionTime(null)).toBe("—")
+    expect(revisionTime(undefined)).toBe("—")
   })
 })

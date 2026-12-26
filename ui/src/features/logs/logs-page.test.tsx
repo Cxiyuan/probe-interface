@@ -123,6 +123,48 @@ describe("LogsPage 实时尾随", () => {
     expect(screen.queryByText("streamed line")).not.toBeInTheDocument()
   })
 
+  it("实时尾随追加的新行会把滚动容器贴到底部", async () => {
+    const FakeEventSource = installFakeEventSource()
+    mockFetch({
+      "/api/ui/v1/logs": { body: logsPayload([BASE_ENTRY]) },
+      "/api/ui/v1/settings": { body: settingsFixture },
+    })
+
+    renderWithProviders(<LogsPage />, { route: "/logs" })
+    await screen.findByText("probe started")
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole("switch", { name: "实时尾随" }))
+    const source = FakeEventSource.instances[0]
+
+    act(() => {
+      source.open()
+      source.message({
+        ts: "2026-01-01T00:00:05Z",
+        level: "warning",
+        unit: "probe.service",
+        message: "first streamed line",
+      })
+    })
+
+    const scroller = await screen.findByTestId("logs-stream-scroll")
+    Object.defineProperty(scroller, "scrollHeight", {
+      configurable: true,
+      value: 2400,
+    })
+    scroller.scrollTop = 0
+
+    act(() => {
+      source.message({
+        ts: "2026-01-01T00:00:06Z",
+        level: "warning",
+        unit: "probe.service",
+        message: "second streamed line",
+      })
+    })
+    expect(scroller.scrollTop).toBe(2400)
+  })
+
   it("建流失败（429）且名额已满时提示“已达上限”并回退轮询", async () => {
     const FakeEventSource = installFakeEventSource()
     const fetchMock = mockFetch({

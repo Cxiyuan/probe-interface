@@ -87,6 +87,8 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { formatIso } from "@/lib/format"
 
+import { importDryRunSummary, importValidationScope } from "./rules-import"
+
 const PROTO_ITEMS = [
   { label: "任意", value: "any" },
   { label: "TCP", value: "tcp" },
@@ -313,9 +315,16 @@ function ImportDialog({
                 <Badge variant={result.dry_run ? "secondary" : "default"}>
                   {result.dry_run ? "试运行" : "已导入"}
                 </Badge>
-                <span className="text-muted-foreground">
+                <span
+                  className="text-muted-foreground"
+                  data-validation={
+                    result.dry_run
+                      ? importValidationScope(result.validation)
+                      : undefined
+                  }
+                >
                   {result.dry_run
-                    ? `${result.count ?? 0} 条通过校验`
+                    ? importDryRunSummary(result)
                     : `成功 ${result.created ?? 0} · 失败 ${result.failed ?? 0}`}
                 </span>
               </div>

@@ -152,7 +152,14 @@ export function shortRevision(revision: string | null | undefined): string {
   return revision ? revision.slice(0, 12) : "—"
 }
 
-/** 时间格式化：草稿的 `created_at` 是 epoch 毫秒，历史版本是 ISO 字符串。 */
+/** Unix 秒与 Unix 毫秒的分界（1e12 ms ≈ 2001-09），只用于 `revisionTime` 的量级判断。 */
+const UNIX_MS_THRESHOLD = 1_000_000_000_000
+
+/**
+ * 时间格式化：草稿的 `created_at` 是 **Unix 秒**（BFF 用 `int(time.time())` 写入），
+ * 历史版本是 ISO 字符串。旧版本/历史数据里出现过毫秒，所以数字分支按量级兼容两种：
+ * 小于 `UNIX_MS_THRESHOLD` 的值当作秒、乘 1000，否则原样当毫秒（行为不变）。
+ */
 export function revisionTime(
   value: string | number | null | undefined
 ): string {
@@ -162,7 +169,8 @@ export function revisionTime(
   if (typeof value === "string") {
     return formatIso(value)
   }
-  return formatTime(value < 1_000_000_000_000 ? value * 1000 : value)
+  // 1e12 ms ≈ 2001-09：真实时间戳的秒值远小于它，毫秒值远大于它。
+  return formatTime(value < UNIX_MS_THRESHOLD ? value * 1000 : value)
 }
 
 function detailRecord(error: ApiError): Record<string, unknown> | null {

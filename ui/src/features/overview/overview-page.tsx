@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -55,6 +56,7 @@ import {
   formatTime,
 } from "@/lib/format"
 
+import { historySamplingMark } from "./history-summary"
 import { OverviewModules } from "./module-cards"
 import {
   businessLabel,
@@ -245,6 +247,8 @@ export function OverviewPage() {
   // “没有采样”，用户看不到错误也无法重试。旧数据在 error 时标过期。
   const historyError: unknown = historyQuery.isError ? historyQuery.error : null
   const historyStale = historyError !== null && history !== null
+  // 抽样标记：`sampled=true` 时曲线是等距子集，必须画在标题旁（QA P1）。
+  const samplingMark = historySamplingMark(history)
   const lastRate = stats?.rates?.captured?.last_1s
   const liveError = overviewQuery.isError
     ? errorMessage(overviewQuery.error)
@@ -362,6 +366,16 @@ export function OverviewPage() {
       <Card>
         <CardHeader>
           <CardTitle>抓包速率</CardTitle>
+          {samplingMark ? (
+            <CardAction>
+              <Badge
+                variant="secondary"
+                title="history.sampled=true · 序列是窗口内等距子集，count 不是窗口里的真实条数"
+              >
+                {samplingMark}
+              </Badge>
+            </CardAction>
+          ) : null}
           <CardDescription>
             {history
               ? `最近 ${history.requested} · 来源 ${

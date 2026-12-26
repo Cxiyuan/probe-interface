@@ -1,5 +1,4 @@
 import { useState } from "react"
-import { useQueryClient } from "@tanstack/react-query"
 import {
   CircleAlertIcon,
   ClipboardListIcon,
@@ -160,7 +159,6 @@ function AuditTable({ events }: { events: AuditEvent[] }) {
 }
 
 export function AuditPage() {
-  const queryClient = useQueryClient()
   const [draft, setDraft] = useState<AuditFilters>(DEFAULT_AUDIT_FILTERS)
   const [filters, setFilters] = useState<AuditFilters>(DEFAULT_AUDIT_FILTERS)
   const auditQuery = useAuditQuery(filters)
@@ -170,6 +168,9 @@ export function AuditPage() {
   const hasNextPage = auditQuery.hasNextPage === true
   const firstPageError = auditQuery.isError && pages.length === 0
   const firstPagePending = auditQuery.isPending && pages.length === 0
+  // 已有页时手动刷新失败：react-query 保留旧页（isRefetchError），不能静默停在
+  // 旧数据上——旧行继续显示，但必须给出可重试的错误条。
+  const refreshError = auditQuery.isRefetchError
 
   return (
     <div className="flex flex-col gap-4">
@@ -184,9 +185,7 @@ export function AuditPage() {
         <Button
           variant="outline"
           size="sm"
-          onClick={() =>
-            void queryClient.invalidateQueries({ queryKey: ["audit"] })
-          }
+          onClick={() => void auditQuery.refresh()}
         >
           <RefreshCwIcon data-icon="inline-start" />
           刷新
@@ -332,6 +331,23 @@ export function AuditPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          {refreshError ? (
+            <Alert variant="destructive">
+              <CircleAlertIcon />
+              <AlertTitle>刷新失败，仍显示上次结果</AlertTitle>
+              <AlertDescription className="flex flex-col gap-2">
+                <span>{errorMessage(auditQuery.error)}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="self-start"
+                  onClick={() => void auditQuery.refresh()}
+                >
+                  重试
+                </Button>
+              </AlertDescription>
+            </Alert>
+          ) : null}
           {firstPagePending ? (
             <div className="flex flex-col gap-2">
               {Array.from({ length: 8 }).map((_, index) => (

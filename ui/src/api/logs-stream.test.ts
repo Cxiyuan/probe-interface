@@ -12,6 +12,7 @@ interface StreamProps {
   paused: boolean
   query: typeof QUERY
   onFatal?: (failure: LogsStreamFailure) => void
+  maxEntries?: number
 }
 
 function entry(ts: string, message: string): LogEntry {
@@ -175,5 +176,37 @@ describe("useLogsStream", () => {
     expect(result.current.failure).toBeNull()
     expect(FakeEventSource.instances).toHaveLength(3)
     expect(FakeEventSource.instances[2].url).toContain("level=err")
+  })
+
+  it("去重集合有界：只留与条目窗口同宽的 key，滑出窗口的日志能重新入列", () => {
+    const FakeEventSource = installFakeEventSource()
+    // 把窗口压到 3 条，用行为验证去重集合跟着窗口走（而不是一个无限增长的 Set）。
+    const { result } = setup({ maxEntries: 3 })
+    const source = FakeEventSource.instances[0]
+
+    act(() => {
+      source.open()
+      ;["e1", "e2", "e3", "e4"].forEach((message, index) => {
+        source.message(entry(`2026-01-01T00:00:0${index}Z`, message))
+      })
+    })
+    expect(result.current.entries.map((item) => item.message)).toEqual([
+      "e2",
+      "e3",
+      "e4",
+    ])
+
+    act(() => {
+      // e1 已被挤出窗口，它的 key 也应从去重集合删掉 → 回放时重新入列（不是被
+      // 无限增长的历史 key 永远挡掉）。
+      source.message(entry("2026-01-01T00:00:00Z", "e1"))
+      // e3 还在窗口里：重复帧仍然丢弃，窗口不重复也不超过上限。
+      source.message(entry("2026-01-01T00:00:02Z", "e3"))
+    })
+    expect(result.current.entries.map((item) => item.message)).toEqual([
+      "e3",
+      "e4",
+      "e1",
+    ])
   })
 })

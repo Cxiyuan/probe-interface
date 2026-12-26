@@ -143,7 +143,7 @@ describe("契约派生（T-50）", () => {
       OpOk<"save_draft_api_ui_v1_config_draft_put">
     >().toEqualTypeOf<ConfigDraft>()
     expectTypeOf<ConfigDraft["content"]>().toEqualTypeOf<string>()
-    // 契约里草稿 `created_at` 是 epoch 毫秒，历史版本才是 ISO 字符串。
+    // 契约里草稿 `created_at` 是 Unix 秒（BFF 写 `int(time.time())`），历史版本才是 ISO 字符串。
     expectTypeOf<ConfigDraft["created_at"]>().toEqualTypeOf<number>()
 
     expectTypeOf<ConfigValidationResult["valid"]>().toEqualTypeOf<boolean>()

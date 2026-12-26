@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from manger import journal_stream
 from manger.journal import JournalUnavailable
 from manger.journal_stream import (
     DEFAULT_HEARTBEAT_S,
@@ -99,6 +100,19 @@ class StubbornProcess(FakeProcess):
         self.waited += 1
         while self.returncode is None:
             await asyncio.sleep(3600)  # 永远不返回：逼出 kill 分支
+        return self.returncode
+
+
+class SlowExitProcess(FakeProcess):
+    """stdout 已 EOF，但 ``wait()`` 迟迟不返回（退出码未知，QA S3）。
+
+    ``terminate()`` 之后才肯交出 ``-15``，所以 ``aclose()`` 不会卡在 TERM_GRACE_S。
+    """
+
+    async def wait(self) -> int:
+        self.waited += 1
+        while self.returncode is None:
+            await asyncio.sleep(0.01)
         return self.returncode
 
 
@@ -371,6 +385,32 @@ def test_clean_exit_emits_no_error_event() -> None:
 
     assert len(frames) == 1
     assert "event: error" not in frames[0]
+
+
+def test_exit_timeout_emits_error_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """QA S3：stdout 已 EOF 但等不到退出码时也要发 error 帧，不能静默断流。"""
+
+    # 把等待退出码的窗口压到 50ms：本用例不真等 EXIT_WAIT_S=2s。
+    monkeypatch.setattr(journal_stream, "EXIT_WAIT_S", 0.05)
+
+    async def scenario() -> tuple[list[str], FakeProcess]:
+        process = SlowExitProcess(
+            _reader(record_line(message="before exit timeout")), running=True
+        )
+        return await _drain(make_stream(process)), process
+
+    frames, process = asyncio.run(scenario())
+
+    # 已读到的日志照常发完，然后是一帧「退出码未知」。
+    assert len(frames) == 2
+    assert _payload(frames[0])["message"] == "before exit timeout"
+    error = _error_payload(frames[1])
+    assert error["code"] == "logs_unavailable"
+    assert "did not exit" in error["message"]
+    assert "timeout" in error["message"]
+    assert "unknown" in error["message"]
+    # 收流照常回收子进程。
+    assert process.terminated == 1
 
 
 def test_build_follow_command_whitelists_arguments() -> None:

@@ -171,9 +171,10 @@
 
 参数与 `GET /logs` 完全同口径（`level`/`since`/`q`/`lines`），只是把「一次性读取」
 换成「先回放 `lines` 行再尾随」。降级也同口径：journalctl 起不来时**在开始发送流之前**
-返回 `503 logs_unavailable`；运行中非 0 退出、或 stdout 读错误（管道断开 / 单行超过
-1 MiB 缓冲上限）都发一条 `event: error`（`code="logs_unavailable"`，message 带错误
-原因）再关闭，不会假装流还在，也不会把读错误当成 EOF 静默收流（QA S3）。
+返回 `503 logs_unavailable`；运行中非 0 退出、stdout 读错误（管道断开 / 单行超过
+1 MiB 缓冲上限）、或 stdout 已 EOF 但等不到退出码（`EXIT_WAIT_S=2s` 超时）都发一条
+`event: error`（`code="logs_unavailable"`，message 带错误原因 / `timeout`）再关闭，
+不会假装流还在，也不会把读错误/未知退出当成 EOF 静默收流（QA S3）。
 
 并发口径（QA S3）：整个 BFF 同时最多 `MANGER_LOG_STREAM_MAX` 条流（默认 4，校验
 1..32），每条流对应一个 `journalctl --follow` 子进程；名额满时新请求直接
@@ -237,8 +238,8 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 - 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
   `probe.error.code` 为 `probe_unreachable` / `probe_timeout` / `probe_invalid_response`
   （后者= probe 回了 200 但正文被截断、content-type 不是 JSON（如反代/门户的 HTML
-  错误页）、或不是合法 JSON：**不可信**，不是「数据为空」；透传端点遇到同样情况回
-  502，不把 HTML 当 `data` 交给 UI）。
+  错误页）、**不是合法 JSON**、或**不是 JSON 对象**（数组/标量）：**不可信**，不是
+  「数据为空」；透传端点遇到同样情况回 502，不把 HTML 当 `data` 交给 UI）。
   UI **保留上次成功数据**，
   打「离线/过期标记」（不清空页面、不跳错误页）；恢复后下一次轮询自动回在线。
   同一条规则适用于 `/version`：probe/helper 任一侧掉线仍 200，按 `probe.reachable`
@@ -252,10 +253,15 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   `limit` 也有上限（默认 500）。
 - 设置页：只按 `capabilities` 渲染；`available=false` 的项显示 `requires` 文案，
   不渲染可点击按钮。`view_config` 恒可用；`edit_config`/`apply_config`/`restart_probe`
-  是**动态**的（看 `MANGER_HELPER_SOCKET` 是否挂着 socket）：helper 不在线时
-  `available=false` + `requires` 指向 `MANGER_HELPER_SOCKET`，在线时 `available=true`
-  并给出 BFF 路径（`restart_probe` 的 `requires` 仍写 `HELPER_ALLOW_RESTART`，开关关闭时
-  helper 回 `501`）。端点层面的 helper 掉线仍是 `503 helper_unavailable`，由 UI 提示。
+  是**动态**的：先看 `MANGER_HELPER_SOCKET` 是否挂着 socket，再调 helper 的 `version`
+  （短超时 2s）取 `apply_enabled`/`restart_enabled`。helper 不在线/不应答时三项都是
+  `available=false` + `requires` 指向 `MANGER_HELPER_SOCKET`；在线时
+  `available=apply_enabled`（edit/apply）或 `restart_enabled`（restart），`requires`
+  分别是 `HELPER_ALLOW_CONFIG_APPLY` / `HELPER_ALLOW_RESTART`（开关关闭时就是让运维
+  去打开的那一行）。旧 helper 没有这两个字段时回退到「socket 在即可用」，`requires`
+  仍写明开关名。`/settings` 永远 200：helper 卡死只会让这三项降级，不会拖住整页
+  （探测超时 `min(2s, MANGER_HELPER_TIMEOUT_S)`）。端点层面的 helper 掉线仍是
+  `503 helper_unavailable`，由 UI 提示。
 - 配置页（第六个闭环）：
   - 草稿正文上限 48 KiB（UTF-8 字节）；超限/非 JSON/非对象 → `400 invalid_draft`。
   - 校验失败是 **200 + `valid=false`**（probe 的 `--check-config` 退出 2）；只有 helper
@@ -267,7 +273,12 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
     不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
 
-## 规则导入 / 导出口径（W28 QA + W31 QA S1）
+## 规则导入 / 导出口径（W28 QA + W31 QA S1 + W36 QA S3）
+
+- `GET /rules` 的五个过滤参数（`id/src_ip/dst_ip/dst_port/proto`）用 FastAPI `Query`
+  显式声明：它们出现在 OpenAPI 的 `parameters` 里（全部可选、类型 `string|null`），生成
+  的前端类型不再是 `never`。过滤/透传语义不变：未声明的键丢弃、空串不转发，值原样
+  交给 probe（端口/协议合法性由 probe 判并透传 400）。
 
 - `GET /rules` 与 `GET /rules/export` 都要求 probe 的 `rules` 是**数组**：不是数组
   （对象/字符串/null/缺字段）一律 `502 probe_invalid_response`，

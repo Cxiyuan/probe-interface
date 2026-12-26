@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -91,3 +93,21 @@ def test_operation_count_matches_acceptance_doc(client: TestClient) -> None:
         if method in HTTP_METHODS
     }
     assert len(operations) == len(EXPECTED_OPERATIONS) == EXPECTED_OPERATION_COUNT
+
+
+# QA S3：``GET /rules`` 的过滤参数必须出现在 OpenAPI 的 ``parameters`` 里。
+# 以前从 ``request.query_params`` 手工挑键，文档里这条操作根本没有 parameters，
+# 生成的前端类型把查询参数当 ``never``，UI 只能硬编码名字。
+RULE_QUERY_PARAMETERS = ("id", "src_ip", "dst_ip", "dst_port", "proto")
+
+
+def test_get_rules_declares_query_parameters(app: FastAPI) -> None:
+    document = app.openapi()
+    parameters = document["paths"]["/api/ui/v1/rules"]["get"].get("parameters", [])
+    query = {item["name"]: item for item in parameters if item.get("in") == "query"}
+    assert set(query) == set(RULE_QUERY_PARAMETERS)
+    for name, item in query.items():
+        # 全部可选（不传就是「不过滤」），且按字符串声明：BFF 不做类型转换，
+        # 端口/协议是否合法由 probe 判并原样透传 400。
+        assert item["required"] is False, name
+        assert "string" in json.dumps(item["schema"]), name

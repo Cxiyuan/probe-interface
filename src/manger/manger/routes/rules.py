@@ -5,6 +5,11 @@ probe 的响应用不清时（``rules`` 不是数组）一律 502 ``probe_invali
 与 ``GET /rules`` 一样，导出也不得用 ``count=0`` 掩盖上游契约破裂（QA P1）。
 导入接受导出文件自带的只读字段（``id``/``created_at``/``updated_at``）但**剥离**，
 保证「导出 → 导入」round-trip 成功（QA S1）。
+
+``GET /rules`` 的五个过滤参数用 FastAPI ``Query`` 显式声明（QA S3）：以前从
+``request.query_params`` 里手工挑键，OpenAPI 的 ``parameters`` 为空（生成的前端类型
+把它当 ``never``），UI 只能硬编码查询参数名。声明后名字/可空/类型都进了契约，
+过滤与透传语义不变（未声明的键仍然丢弃，空串仍然不转发）。
 """
 
 from __future__ import annotations
@@ -13,7 +18,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from pydantic import BaseModel
 
 from manger.errors import ApiError
@@ -115,11 +120,30 @@ def _probe_rules(payload: Mapping[str, Any]) -> list[Any]:
 
 
 @router.get("/rules", response_model=RulesResponse)
-async def list_rules(request: Request) -> dict[str, Any]:
+async def list_rules(
+    request: Request,
+    # 声明而不是手抠 ``request.query_params``：过滤键要出现在 OpenAPI 的 parameters
+    # 里，前端才能按契约生成类型。全部按字符串声明，BFF 不做类型转换（probe 负责解析
+    # 端口/协议，校验失败的 400 原样透传）。
+    rule_id: str | None = Query(
+        default=None, alias="id", description="rule id filter (decimal string)"
+    ),
+    src_ip: str | None = Query(default=None, description="source IP / CIDR filter"),
+    dst_ip: str | None = Query(default=None, description="destination IP / CIDR filter"),
+    dst_port: str | None = Query(default=None, description="destination port filter"),
+    proto: str | None = Query(default=None, description="protocol filter (tcp/udp/...)"),
+) -> dict[str, Any]:
     state = get_state(request)
+    provided = {
+        "id": rule_id,
+        "src_ip": src_ip,
+        "dst_ip": dst_ip,
+        "dst_port": dst_port,
+        "proto": proto,
+    }
     params: dict[str, str] = {}
     for key in ALLOWED_QUERY:
-        value = request.query_params.get(key)
+        value = provided[key]
         if value is not None and value != "":
             params[key] = value
     payload = await forward(state.probe, "GET", "/api/v1/filters", params=params or None)

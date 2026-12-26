@@ -181,8 +181,9 @@ def default_result(action: str, params: dict[str, Any]) -> dict[str, Any]:
     if action == "system.restart_probe":
         return {"unit": "probe.service", "exit_code": 0, "stderr_tail": ""}
     if action == "version":
-        # helper v2 的 version 动作（T-41）：probe --version 失败时仍成功，
-        # 只回 probe_version=null + probe_error；升级开关默认关。
+        # helper v2 的 version 动作（T-41 + W35）：probe --version 失败时仍成功，
+        # 只回 probe_version=null + probe_error；升级开关默认关；两个写开关与
+        # `helper --check` 同口径（apply 默认开、restart 默认关）。
         return {
             "helper_version": "0.1.0",
             "probe_bin": "/usr/local/bin/probe",
@@ -190,6 +191,8 @@ def default_result(action: str, params: dict[str, Any]) -> dict[str, Any]:
             "probe_error": None,
             "socket": "/run/probe-helper.sock",
             "actions": sorted(ACTIONS),
+            "apply_enabled": True,
+            "restart_enabled": False,
             "upgrade_enabled": False,
         }
     return {}

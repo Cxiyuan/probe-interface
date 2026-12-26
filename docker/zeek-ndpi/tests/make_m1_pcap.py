@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic M1 nDPI/Zeek regression captures."""
 
+import hashlib
 import os
 import struct
 import sys
@@ -133,19 +134,23 @@ def network_frame(writer, src_ip, dst_ip, protocol, payload, vlan=None,
     return ethernet_frame(src_ip, ip, ethertype, vlan=vlan, trailer=trailer)
 
 
-def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b""):
+def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b"",
+                options=b""):
+    if len(options) % 4:
+        raise ValueError("TCP options must be a multiple of 4 bytes")
+    data_offset = ((5 + len(options) // 4) << 4)
     tcp = struct.pack(
         "!HHIIBBHHH",
         sport,
         dport,
         seq & 0xFFFFFFFF,
         ack & 0xFFFFFFFF,
-        5 << 4,
+        data_offset,
         flags,
         65535,
         0,
         0,
-    ) + payload
+    ) + options + payload
     tcp_checksum = checksum(
         l4_pseudo_header(src_ip, dst_ip, 6, len(tcp)) + tcp
     )
@@ -154,8 +159,11 @@ def tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload=b""):
 
 
 def tcp_frame(writer, src_ip, dst_ip, sport, dport, seq, ack, flags,
-              payload=b"", vlan=None, ipv4_total_len=None, trailer=b""):
-    tcp = tcp_segment(src_ip, dst_ip, sport, dport, seq, ack, flags, payload)
+              payload=b"", vlan=None, ipv4_total_len=None, trailer=b"",
+              options=b""):
+    tcp = tcp_segment(
+        src_ip, dst_ip, sport, dport, seq, ack, flags, payload, options
+    )
     return network_frame(
         writer,
         src_ip,
@@ -215,7 +223,7 @@ def write_ipv4_fragments(writer, src_ip, dst_ip, protocol, payload,
 class TcpFlow:
     def __init__(self, writer, client_port, server_port, client_ip=CLIENT_IP,
                  server_ip=SERVER_IP, vlan=None, ipv4_total_len=None,
-                 trailer=b""):
+                 trailer=b"", syn_options=b""):
         self._writer = writer
         self._client_port = client_port
         self._server_port = server_port
@@ -224,11 +232,12 @@ class TcpFlow:
         self._vlan = vlan
         self._ipv4_total_len = ipv4_total_len
         self._trailer = trailer
+        self._syn_options = syn_options
         self._client_seq = 1000 + client_port
         self._server_seq = 5000 + server_port
 
     def _emit(self, from_client, flags, payload=b"", ack=None, seq=None,
-              advance=True):
+              advance=True, options=b""):
         if from_client:
             src_ip, dst_ip = self._client_ip, self._server_ip
             sport, dport = self._client_port, self._server_port
@@ -253,6 +262,7 @@ class TcpFlow:
             vlan=self._vlan,
             ipv4_total_len=self._ipv4_total_len,
             trailer=self._trailer,
+            options=options,
         )
         self._writer.write(frame)
 
@@ -265,9 +275,12 @@ class TcpFlow:
 
     def handshake(self, retransmit_syn=False):
         syn_seq = self._client_seq
-        self._emit(True, 0x02, ack=0)
+        self._emit(True, 0x02, ack=0, options=self._syn_options)
         if retransmit_syn:
-            self._emit(True, 0x02, ack=0, seq=syn_seq, advance=False)
+            self._emit(
+                True, 0x02, ack=0, seq=syn_seq, advance=False,
+                options=self._syn_options,
+            )
         self._emit(False, 0x12)
         self._emit(True, 0x10)
 
@@ -388,6 +401,134 @@ def tls_server_hello(tls13):
         + extensions
     )
     handshake = b"\x02" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
+
+
+# M2a certificate fixture. nDPI's TLS dissector extracts issuer/subject/validity
+# by scanning the DER certificate for its OID and UTCTime patterns; the DER
+# below is structurally valid X.509 but its signature bytes are deterministic
+# placeholders: neither nDPI nor this regression verifies signatures.
+#
+# The hostname is www.cloudflare.com (and the flow uses TEST-NET server IP
+# 198.51.100.20). nDPI 6.0 adds "Mismatching protocol with server IP address"
+# for a Google/Apple/Microsoft/Meta app seen on an IP outside that provider's
+# ranges; Cloudflare is not in that check, so the only risk on this flow is the
+# self-signed certificate, which keeps the assertion focused and deterministic.
+M2A_CERT_COMMON_NAME = "www.cloudflare.com"
+M2A_CERT_VALIDITY = (b"230101000000Z", b"240101000000Z")
+
+# A real client's SYN carries TCP options. Beyond realism, nDPI 6.0 flags a SYN
+# without options as a mass scanner (NDPI_MALICIOUS_FINGERPRINT, "Massive
+# scanner detected (probably zmap)"), which would add risk bit 28 to this flow
+# and drown out the self-signed-certificate assertion.
+M2A_SYN_OPTIONS = (
+    b"\x02\x04\x05\xb4"  # MSS 1460
+    b"\x04\x02"  # SACK permitted
+    b"\x08\x0a\x00\x00\x00\x00\x00\x00\x00\x00"  # timestamps (tsval/tsecr 0)
+    b"\x01"  # NOP
+    b"\x03\x03\x07"  # window scale 7
+)
+
+
+def der_length(length):
+    if length < 0x80:
+        return bytes([length])
+    encoded = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(encoded)]) + encoded
+
+
+def der(tag, content):
+    return bytes([tag]) + der_length(len(content)) + content
+
+
+def der_integer(value):
+    encoded = value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+    if encoded[0] & 0x80:
+        encoded = b"\x00" + encoded
+    return der(0x02, encoded)
+
+
+def der_positive_integer(raw_bytes):
+    raw_bytes = raw_bytes.lstrip(b"\x00") or b"\x00"
+    if raw_bytes[0] & 0x80:
+        raw_bytes = b"\x00" + raw_bytes
+    return der(0x02, raw_bytes)
+
+
+def der_oid(dotted):
+    parts = [int(part) for part in dotted.split(".")]
+    body = bytearray([40 * parts[0] + parts[1]])
+    for part in parts[2:]:
+        chunk = bytearray([part & 0x7F])
+        part >>= 7
+        while part:
+            chunk.append(0x80 | (part & 0x7F))
+            part >>= 7
+        body += bytes(reversed(chunk))
+    return der(0x06, bytes(body))
+
+
+def x509_name(common_name):
+    attributes = (
+        ("2.5.4.6", "US"),
+        ("2.5.4.10", "ndpi-zeek"),
+        ("2.5.4.3", common_name),
+    )
+    rdns = b"".join(
+        der(0x31, der(0x30, der_oid(oid) + der(0x13, value.encode("ascii"))))
+        for oid, value in attributes
+    )
+    return der(0x30, rdns)
+
+
+def sha256_rsa_algorithm():
+    return der(0x30, der_oid("1.2.840.113549.1.1.11") + der(0x05, b""))
+
+
+def rsa_public_key_info():
+    modulus = hashlib.sha256(b"ndpi-zeek-m2a-cert").digest() * 8
+    rsa_key = der(
+        0x30,
+        der_positive_integer(modulus) + der_integer(65537),
+    )
+    return der(
+        0x30,
+        der(0x30, der_oid("1.2.840.113549.1.1.1") + der(0x05, b""))
+        + der(0x03, b"\x00" + rsa_key),
+    )
+
+
+def subject_alt_name_extension(hostname):
+    general_names = der(0x30, der(0x82, hostname.encode("ascii")))
+    extension = der(0x30, der_oid("2.5.29.17") + der(0x04, general_names))
+    return der(0xA3, der(0x30, extension))
+
+
+def self_signed_certificate_der(common_name=M2A_CERT_COMMON_NAME):
+    not_before, not_after = M2A_CERT_VALIDITY
+    algorithm = sha256_rsa_algorithm()
+    name = x509_name(common_name)
+    tbs = der(
+        0x30,
+        der(0xA0, der_integer(2))
+        + der_positive_integer(b"\x01")
+        + algorithm
+        + name
+        + der(0x30, der(0x17, not_before) + der(0x17, not_after))
+        + name
+        + rsa_public_key_info()
+        + subject_alt_name_extension(common_name),
+    )
+    signature = hashlib.sha256(tbs).digest() * 8
+    return der(0x30, tbs + algorithm + der(0x03, b"\x00" + signature))
+
+
+def tls_certificate(certificate_der):
+    certificate_list = (
+        len(certificate_der).to_bytes(3, "big") + certificate_der
+    )
+    body = len(certificate_list).to_bytes(3, "big") + certificate_list
+    handshake = b"\x0b" + len(body).to_bytes(3, "big") + body
     return b"\x16\x03\x03" + struct.pack("!H", len(handshake)) + handshake
 
 
@@ -606,6 +747,20 @@ def write_edge_cases(writer):
     )
 
 
+def write_m2a_metadata(writer):
+    """TLS 1.2 handshake carrying a self-issued certificate.
+
+    Kept in its own capture so the long-standing m1.pcap stays byte-for-byte
+    identical: the writer e2e asserts exactly 31 envelopes from m1.pcap.
+    """
+    cert_flow = TcpFlow(writer, 42001, 443, syn_options=M2A_SYN_OPTIONS)
+    cert_flow.handshake()
+    cert_flow.client_data(tls_client_hello(M2A_CERT_COMMON_NAME, tls13=False))
+    cert_flow.server_data(tls_server_hello(tls13=False))
+    cert_flow.server_data(tls_certificate(self_signed_certificate_der()))
+    cert_flow.close()
+
+
 def main(output_dir):
     os.makedirs(output_dir, exist_ok=True)
     empty = PcapWriter(os.path.join(output_dir, "empty.pcap"))
@@ -615,6 +770,10 @@ def main(output_dir):
     write_baseline(writer)
     write_edge_cases(writer)
     writer.close()
+
+    m2a = PcapWriter(os.path.join(output_dir, "m2a.pcap"))
+    write_m2a_metadata(m2a)
+    m2a.close()
 
 
 if __name__ == "__main__":

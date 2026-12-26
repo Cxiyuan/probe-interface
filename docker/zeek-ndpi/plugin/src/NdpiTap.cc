@@ -1,5 +1,7 @@
 #include "NdpiTap.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 
@@ -8,6 +10,12 @@
 namespace ndpi_zeek {
 
 namespace {
+
+// Upper bound applied to every string exported to Zeek. nDPI itself already
+// truncates most of these (host_server_name is 80 bytes, risk detail strings
+// are built into fixed buffers), but certificate DNs and risk joins are
+// caller-sized and must not grow the connection record without bound.
+constexpr std::size_t kMaxFieldBytes = 512;
 
 std::string NameOr(const char* value, const char* fallback) {
     if ( value == nullptr || value[0] == '\0' )
@@ -106,6 +114,66 @@ bool GetL3Buffer(const zeek::Packet& pkt, const unsigned char*& data, unsigned s
     return true;
 }
 
+// Copy at most kMaxFieldBytes bytes, replacing ASCII control characters so a
+// hostile payload cannot inject tabs, newlines or other log delimiters.
+std::string SanitizeString(const char* value) {
+    if ( value == nullptr )
+        return {};
+
+    std::string out;
+    out.reserve(kMaxFieldBytes);
+
+    for ( const char* cursor = value; *cursor != '\0' && out.size() < kMaxFieldBytes; ++cursor ) {
+        const auto byte = static_cast<unsigned char>(*cursor);
+        out.push_back(byte < 0x20 || byte == 0x7f ? '?' : static_cast<char>(byte));
+    }
+
+    return out;
+}
+
+void AppendToken(std::string& out, const char* token) {
+    if ( token == nullptr || token[0] == '\0' )
+        return;
+
+    if ( out.size() >= kMaxFieldBytes )
+        return;
+
+    if ( ! out.empty() )
+        out.push_back(';');
+
+    const std::size_t room = kMaxFieldBytes - out.size();
+    out.append(token, std::min(std::strlen(token), room));
+}
+
+// The nDPI flow struct keeps TLS/DTLS/QUIC metadata in the protos union; it
+// must not be read for other protocol families or it aliases unrelated state.
+bool IsTlsLike(const ndpi_protocol& protocol) {
+    const auto is_tls_family = [](uint16_t proto) {
+        return proto == NDPI_PROTOCOL_TLS || proto == NDPI_PROTOCOL_DTLS ||
+               proto == NDPI_PROTOCOL_QUIC;
+    };
+
+    return is_tls_family(protocol.proto.master_protocol) ||
+           is_tls_family(protocol.proto.app_protocol);
+}
+
+std::string RiskNames(ndpi_risk risk) {
+    std::string names;
+    const auto max_risk = static_cast<uint32_t>(NDPI_MAX_RISK);
+
+    for ( uint32_t bit = 1; bit < max_risk; ++bit ) {
+        if ( (risk & (static_cast<ndpi_risk>(1) << bit)) == 0 )
+            continue;
+
+        AppendToken(names, ndpi_risk2str(static_cast<ndpi_risk_enum>(bit)));
+
+        if ( names.size() >= kMaxFieldBytes )
+            break;
+    }
+
+    return SanitizeString(names.c_str());
+}
+
 }  // namespace
 
 NdpiTap::NdpiTap(ndpi_detection_module_struct* ndpi) : ndpi_(ndpi) {}
@@ -171,6 +239,71 @@ void NdpiTap::SnapshotResult() {
         confidence_ = NameOr(ndpi_confidence_get_name(flow_->confidence), "Unknown");
         guessed_ = flow_->protocol_was_guessed != 0;
     }
+
+    SnapshotRisk();
+    SnapshotTls();
+}
+
+void NdpiTap::SnapshotRisk() {
+    if ( flow_ == nullptr || packets_ == 0 )
+        return;
+
+    risk_known_ = true;
+    risk_ = static_cast<uint64_t>(flow_->risk);
+
+    uint16_t client_score = 0;
+    uint16_t server_score = 0;
+    risk_score_ = ndpi_risk2score(flow_->risk, &client_score, &server_score);
+
+    risk_names_ = RiskNames(flow_->risk);
+
+    char info[kMaxFieldBytes + 1] = {};
+    if ( ndpi_get_flow_risk_info(flow_, info, static_cast<u_int>(sizeof(info)), 0) != nullptr )
+        risk_info_ = SanitizeString(info);
+}
+
+void NdpiTap::SnapshotTls() {
+    if ( flow_ == nullptr || ! IsTlsLike(result_) )
+        return;
+
+    const auto& tls = flow_->protos.tls_quic;
+
+    if ( tls.ssl_version != 0 ) {
+        char version[32] = {};
+        if ( ndpi_ssl_version2str(version, static_cast<int>(sizeof(version)), tls.ssl_version, nullptr) !=
+             nullptr )
+            tls_version_ = SanitizeString(version);
+    }
+
+    if ( tls.server_cipher != 0 ) {
+        char unknown_cipher[8] = {};
+        const char* cipher = ndpi_cipher2str(tls.server_cipher, unknown_cipher);
+        if ( cipher != nullptr )
+            tls_cipher_ = SanitizeString(cipher);
+    }
+
+    // host_server_name holds the TLS/QUIC SNI for these protocol families.
+    sni_ = SanitizeString(flow_->host_server_name);
+
+    if ( tls.subjectDN != nullptr )
+        tls_subject_ = SanitizeString(tls.subjectDN);
+    if ( tls.issuerDN != nullptr )
+        tls_issuer_ = SanitizeString(tls.issuerDN);
+
+    if ( tls.notBefore != 0 ) {
+        tls_not_before_ = static_cast<double>(tls.notBefore);
+        tls_not_before_known_ = true;
+    }
+    if ( tls.notAfter != 0 ) {
+        tls_not_after_ = static_cast<double>(tls.notAfter);
+        tls_not_after_known_ = true;
+    }
+
+    if ( tls.quic_version != 0 ) {
+        char version[32] = {};
+        if ( ndpi_quic_version2str(version, static_cast<int>(sizeof(version)), tls.quic_version) != nullptr )
+            quic_version_ = SanitizeString(version);
+    }
 }
 
 void NdpiTap::ReleaseFlow() {
@@ -185,9 +318,24 @@ void NdpiTap::UpdateConnVal(zeek::RecordVal* conn_val) {
         return;
 
     const auto assign_string = [conn_val](const char* field, const std::string& value) {
+        if ( value.empty() )
+            return;
+
         const int offset = zeek::id::connection->FieldOffset(field);
         if ( offset >= 0 )
             conn_val->Assign(offset, value);
+    };
+
+    const auto assign_count = [conn_val](const char* field, uint64_t value) {
+        const int offset = zeek::id::connection->FieldOffset(field);
+        if ( offset >= 0 )
+            conn_val->Assign(offset, value);
+    };
+
+    const auto assign_time = [conn_val](const char* field, double value) {
+        const int offset = zeek::id::connection->FieldOffset(field);
+        if ( offset >= 0 )
+            conn_val->AssignTime(offset, value);
     };
 
     assign_string("ndpi_master", master_);
@@ -198,6 +346,25 @@ void NdpiTap::UpdateConnVal(zeek::RecordVal* conn_val) {
     const int guessed_offset = zeek::id::connection->FieldOffset("ndpi_guessed");
     if ( guessed_offset >= 0 )
         conn_val->Assign(guessed_offset, guessed_);
+
+    if ( risk_known_ ) {
+        assign_count("ndpi_risk", risk_);
+        assign_count("ndpi_risk_score", static_cast<uint64_t>(risk_score_));
+    }
+
+    assign_string("ndpi_risk_names", risk_names_);
+    assign_string("ndpi_risk_info", risk_info_);
+    assign_string("ndpi_tls_version", tls_version_);
+    assign_string("ndpi_tls_cipher", tls_cipher_);
+    assign_string("ndpi_sni", sni_);
+    assign_string("ndpi_tls_subject", tls_subject_);
+    assign_string("ndpi_tls_issuer", tls_issuer_);
+    assign_string("ndpi_quic_version", quic_version_);
+
+    if ( tls_not_before_known_ )
+        assign_time("ndpi_tls_not_before", tls_not_before_);
+    if ( tls_not_after_known_ )
+        assign_time("ndpi_tls_not_after", tls_not_after_);
 }
 
 }  // namespace ndpi_zeek

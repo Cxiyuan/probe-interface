@@ -23,6 +23,8 @@ public:
 
 private:
     void SnapshotResult();
+    void SnapshotRisk();
+    void SnapshotTls();
     void ReleaseFlow();
 
     ndpi_detection_module_struct* ndpi_ = nullptr;
@@ -36,6 +38,27 @@ private:
     std::string category_ = "Unspecified";
     std::string confidence_ = "Unknown";
     bool guessed_ = false;
+
+    // Flow-wide risk metadata (valid for every protocol family).
+    uint64_t risk_ = 0;
+    uint16_t risk_score_ = 0;
+    bool risk_known_ = false;
+    std::string risk_names_;
+    std::string risk_info_;
+
+    // TLS/DTLS/QUIC metadata. The nDPI flow struct stores these in a union
+    // that is only valid for those protocol families, so they are populated
+    // behind an explicit protocol-family check in SnapshotTls().
+    std::string tls_version_;
+    std::string tls_cipher_;
+    std::string sni_;
+    std::string tls_subject_;
+    std::string tls_issuer_;
+    std::string quic_version_;
+    double tls_not_before_ = 0;
+    double tls_not_after_ = 0;
+    bool tls_not_before_known_ = false;
+    bool tls_not_after_known_ = false;
 };
 
 }  // namespace ndpi_zeek

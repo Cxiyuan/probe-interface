@@ -20,7 +20,7 @@ zeek::plugin::Configuration Plugin::Configure() {
     zeek::plugin::Configuration config;
     config.name = "NDPI::Zeek";
     config.description = "nDPI per-connection classification";
-    config.version = {0, 2, 0};
+    config.version = {0, 3, 0};
     return config;
 }
 

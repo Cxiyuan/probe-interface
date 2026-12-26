@@ -5,17 +5,24 @@ BFF 不持 root；helper 不在线时对应端点返回 503，UI 按错误码提
 用 capabilities 显式告知 UI 依赖什么，避免设置页出现点了没反应的按钮。
 
 能力矩阵中的 helper 三项（``edit_config``/``apply_config``/``restart_probe``）是
-**动态**的（QA S3）：以前恒为 ``available=true``，helper 没装/没启时 UI 仍显示可用，
-点下去只看到 503。现在按 ``MANGER_HELPER_SOCKET`` 是否真的挂着 socket 判定；
-``restart_probe`` 的“重启开关”仍然由 helper 自己表达（关闭时 501 ``unsupported``，
-取决于 ``HELPER_ALLOW_RESTART``），能力表只把依赖写在 ``requires`` 里。
+**动态**的（QA S2/S3）：以前恒为 ``available=true``，helper 没装/没启/开关关闭时 UI 仍
+显示可用，点下去只看到 503/501。现在分两层判定：
+
+1. ``MANGER_HELPER_SOCKET`` 是否真的挂着 socket（只 ``stat``，不建连接）；
+2. helper 的 ``version`` 动作回传的 ``apply_enabled``/``restart_enabled`` 开关
+   （W35 新增；短超时探测，helper 掉线/卡死只让这三项降级，不阻塞 ``/settings`` 200）。
+
+能力表把依赖写在 ``requires`` 里（``HELPER_ALLOW_CONFIG_APPLY``/``HELPER_ALLOW_RESTART``；
+helper 不在线或不应答时是 ``MANGER_HELPER_SOCKET``）。
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -23,6 +30,14 @@ from pydantic import BaseModel, Field
 
 from manger import CONTRACT, PHASE, __version__
 from manger.errors import ApiError
+from manger.helper_client import (
+    HelperClient,
+    HelperError,
+    HelperProtocolError,
+    HelperRequestTooLarge,
+    HelperTimeout,
+    HelperUnavailable,
+)
 from manger.routes.auth import issue_session, session_payload, set_session_cookie
 from manger.routes.deps import (
     client_ip,
@@ -36,6 +51,8 @@ from manger.routes.deps import (
 )
 from manger.schemas import ChangePasswordResponse, SettingsResponse
 from manger.settings import Settings
+
+logger = logging.getLogger("manger.routes.settings")
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -61,14 +78,15 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
     },
     {
         # 由 root helper v2 提供；`available`/`requires` 在 capabilities_for() 里按
-        # helper socket 是否挂上改写（默认值只在 helper 在线时生效）。
+        # helper 是否在线 + 它的 apply_enabled 开关改写（静态默认值只在探测失败时兜底）。
         "id": "edit_config",
         "available": True,
         "path": "/api/ui/v1/config/draft",
         "requires": None,
     },
     {
-        # 同上：helper 不在线 → available=false + requires 指向 MANGER_HELPER_SOCKET。
+        # 同上：helper 不在线/不应答 → available=false + requires 指向 MANGER_HELPER_SOCKET；
+        # 在线但 HELPER_ALLOW_CONFIG_APPLY 关闭 → available=false + requires 指向该变量。
         "id": "apply_config",
         "available": True,
         "path": "/api/ui/v1/config/apply",
@@ -76,7 +94,7 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
     },
     {
         # helper 在线只代表“能调”：真正的重启开关是 helper 的 HELPER_ALLOW_RESTART
-        # （关闭时 helper 回 501 unsupported），所以在线时 requires 仍然注明它。
+        # （version 的 restart_enabled；关闭时 helper 回 501 unsupported）。
         "id": "restart_probe",
         "available": True,
         "path": "/api/ui/v1/system/restart",
@@ -129,16 +147,34 @@ HELPER_CAPABILITIES: frozenset[str] = frozenset(
     {"edit_config", "apply_config", "restart_probe"}
 )
 HELPER_SOCKET_REQUIRES = "MANGER_HELPER_SOCKET (root helper socket is missing or not a socket)"
+HELPER_PROBE_REQUIRES = "MANGER_HELPER_SOCKET (root helper did not answer the version probe)"
+APPLY_REQUIRES = "HELPER_ALLOW_CONFIG_APPLY"
 RESTART_REQUIRES = "HELPER_ALLOW_RESTART"
+
+# 能力 → 打开它需要的 helper 环境变量（`requires` 的原样文案）。
+# ``config.apply``/``config.rollback`` 受 HELPER_ALLOW_CONFIG_APPLY 控制，
+# ``system.restart_probe`` 受 HELPER_ALLOW_RESTART 控制；两者在 helper 的 `version` 里
+# 分别是 `apply_enabled`/`restart_enabled`（W35）。
+HELPER_REQUIRES: dict[str, str] = {
+    "edit_config": APPLY_REQUIRES,
+    "apply_config": APPLY_REQUIRES,
+    "restart_probe": RESTART_REQUIRES,
+}
+
+CAPABILITY_PROBE_TIMEOUT_S = 2.0
+"""读 ``/settings`` 时探测 helper ``version`` 的超时上限（秒）。
+
+设置页是读路径，不能被卡死的 helper 拖到 ``MANGER_HELPER_TIMEOUT_S``（默认 10s）：
+两者取小，测试可以把它压到毫秒级。
+"""
 
 
 def helper_socket_ready(path: str) -> bool:
-    """helper socket 是否已经挂上（部署探测，不做连接）。
+    """helper socket 是否已经挂上（只做 ``stat``，不建连接）。
 
-    只看 ``stat``：``GET /settings`` 是设置页每次进入都要拉的读路径，不能因为 helper
-    卡死而连带变慢（连接探测要等超时），也不应该为了让 helper 多一条空连接而打扰它。
-    真正的“它还活着吗”由调用时的 ``503 helper_unavailable`` 表达，误报方向也是保守的
-    （socket 在但没人监听 → 按钮可点，点了得到 503 提示）。
+    ``GET /settings`` 是设置页每次进入都要拉的读路径：先用一次 ``stat`` 把「没部署
+    helper」的机器挡在连接探测之外（不为不存在的 socket 等超时），再对真挂着的 socket
+    做一次短超时（``CAPABILITY_PROBE_TIMEOUT_S``）的 ``version`` 调用取开关。
 
     判定用 ``S_ISSOCK``：崩溃后残留的普通文件不应该被当成 helper。
     """
@@ -149,29 +185,105 @@ def helper_socket_ready(path: str) -> bool:
         return False
 
 
-def capabilities_for(settings: Settings) -> list[dict[str, Any]]:
-    """把静态能力表按当前部署状态拍平成响应里的 ``capabilities``。
+@dataclass(frozen=True, slots=True)
+class HelperState:
+    """一次 helper ``version`` 探测的结果（能力矩阵的唯一输入）。
+
+    - ``reachable=False``：socket 不在，或调用失败/超时/helper 报错——``requires``
+      指出到底缺什么（socket 还是应答）；
+    - ``reachable=True`` 且开关是 ``None``：老 helper（W35 之前）没这两个字段，
+      回退到「socket 在就可用」的旧口径，开关状态未知。
+    """
+
+    reachable: bool
+    apply_enabled: bool | None = None
+    restart_enabled: bool | None = None
+    requires: str = HELPER_SOCKET_REQUIRES
+
+
+def _switch(result: dict[str, Any], key: str) -> bool | None:
+    """从 helper 的 ``version`` 结果取布尔开关；缺失/类型不对就是 ``None``。"""
+
+    value = result.get(key)
+    return value if isinstance(value, bool) else None
+
+
+async def helper_state(settings: Settings) -> HelperState:
+    """探一次 helper：socket 是否挂上 + ``version`` 里的两个开关。
+
+    调用失败（连不上/超时/非法帧/helper 报错）**不抛**：能力矩阵是只读观测，
+    ``/settings`` 必须 200，降级信息写进 ``requires`` 即可。
+    """
+
+    if not helper_socket_ready(settings.helper_socket):
+        return HelperState(reachable=False, requires=HELPER_SOCKET_REQUIRES)
+
+    client = HelperClient(
+        settings.helper_socket,
+        timeout_s=min(CAPABILITY_PROBE_TIMEOUT_S, settings.helper_timeout_s),
+    )
+    try:
+        result = await client.version()
+    except (
+        HelperUnavailable,
+        HelperTimeout,
+        HelperRequestTooLarge,
+        HelperProtocolError,
+        HelperError,
+    ) as exc:
+        # 读路径不 5xx：helper 在线但不应答（卡死/旧版本/被换掉）也只让三项降级。
+        logger.warning("helper version probe failed; capabilities degraded: %s", exc)
+        return HelperState(reachable=False, requires=HELPER_PROBE_REQUIRES)
+    return HelperState(
+        reachable=True,
+        apply_enabled=_switch(result, "apply_enabled"),
+        restart_enabled=_switch(result, "restart_enabled"),
+    )
+
+
+def _helper_capability(helper: HelperState, capability_id: str) -> tuple[bool, str]:
+    """helper 依赖能力的 ``(available, requires)``。
+
+    ``requires`` 始终写明打开它需要的环境变量（与 W31 的 ``restart_probe`` 口径一致）：
+    在线且开关打开时它是提示信息，关闭时它就是运维要改的那一行。
+    """
+
+    requires = HELPER_REQUIRES[capability_id]
+    if not helper.reachable:
+        return False, helper.requires
+    enabled = (
+        helper.restart_enabled
+        if capability_id == "restart_probe"
+        else helper.apply_enabled
+    )
+    if enabled is None:
+        # 老 helper 没有开关字段：回到「socket 在就可用」，不把能用的部署误判成不可用。
+        return True, requires
+    return enabled, requires
+
+
+def render_capabilities(helper: HelperState) -> list[dict[str, Any]]:
+    """把静态能力表按当前 helper 状态拍平成响应里的 ``capabilities``。
 
     每项结构保持不变（``id``/``available``/``path``/``requires``），UI 不需要改代码。
     """
 
-    helper_ready = helper_socket_ready(settings.helper_socket)
     items: list[dict[str, Any]] = []
     for capability in CAPABILITIES:
         item = dict(capability)
-        if item["id"] in HELPER_CAPABILITIES:
-            if helper_ready:
-                item["available"] = True
-                # restart 的具体开关在 helper（HELPER_ALLOW_RESTART=0 → 501 unsupported），
-                # 能力表只负责告知 UI 依赖什么。
-                item["requires"] = (
-                    RESTART_REQUIRES if item["id"] == "restart_probe" else None
-                )
-            else:
-                item["available"] = False
-                item["requires"] = HELPER_SOCKET_REQUIRES
+        capability_id = str(item["id"])
+        if capability_id in HELPER_CAPABILITIES:
+            available, requires = _helper_capability(helper, capability_id)
+            item["available"] = available
+            item["requires"] = requires
         items.append(item)
     return items
+
+
+async def capabilities_for(settings: Settings) -> list[dict[str, Any]]:
+    """当前部署下的能力矩阵（helper 掉线/开关关闭都只降级，不抛异常）。"""
+
+    return render_capabilities(await helper_state(settings))
 
 
 class PasswordChangeBody(BaseModel):
@@ -227,7 +339,7 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "stream_max": settings.log_stream_max,
             "active_streams": state.log_streams_active,
         },
-        "capabilities": capabilities_for(settings),
+        "capabilities": await capabilities_for(settings),
     }
 
 

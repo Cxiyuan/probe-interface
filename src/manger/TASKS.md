@@ -372,6 +372,31 @@
       478 passed / 94.71%（基线 474 @ `3fce713`，本轮 +4），ruff/mypy/compileall/`--check`
       全过，run 51941159083（push）/ 51941164310（PR），head `b4ba773`，PR #132。
       文档：新增 AC-108、ACCEPTANCE「当前实测」更新、FEATURES 导入/导出口径。
+- [x] T-49（W36 BFF QA S2/S3，只改 `src/manger/**`，基于 `main ef15655`）：
+      1. S2 能力矩阵进一步动态：`routes/settings.py` 先 `stat` socket，再短超时
+         （`CAPABILITY_PROBE_TIMEOUT_S=2s` 与 `MANGER_HELPER_TIMEOUT_S` 取小）调一次
+         helper `version`，取 W35 新增的 `apply_enabled`/`restart_enabled`：
+         `edit_config`/`apply_config` 的 `available=apply_enabled`、`restart_probe` 的
+         `available=restart_enabled`，`requires` 分别写 `HELPER_ALLOW_CONFIG_APPLY`/
+         `HELPER_ALLOW_RESTART`；调用失败/超时/非法帧/helper 报错 → 三项
+         `available=false` + `requires="MANGER_HELPER_SOCKET (root helper did not answer
+         the version probe)"`，`/settings` 仍 200；旧 helper 无字段时回退 socket 口径。
+      2. S3 `journal_stream`：`_exit_code()` 超时返回 `None` 时不再静默收流，发一帧
+         `event: error`（`logs_unavailable`，message 含 did-not-exit/timeout/unknown）
+         再关闭，回收路径不变。
+      3. S3 `upstream.safe_get`：只有 JSON 对象才 `available=true`，数组/标量 →
+         `available=false` + `error.code="probe_invalid_response"`；`ProbeClient.call()`
+         的传输层口径不变。
+      4. S3 `GET /rules` 用 FastAPI `Query` 声明 `id/src_ip/dst_ip/dst_port/proto`
+         （可选、`string|null`），OpenAPI 出现 `parameters`；过滤/透传/丢弃未声明键的
+         语义不变。
+      5. 测试：`test_settings_api.py` +5（开关组合/开关关闭/缺字段/超时/死 socket），
+         `test_journal_stream.py` +1（退出码超时错误帧）、`test_probe_client.py` 改1 加2
+         （数组/标量/对象三种形状）、`test_contract.py` +1（rules query parameters）；
+         `tests/fake_helper.py` 的 `version` 默认结果补上两个开关字段。
+      文档：AC-107 改写为「W36 升级，见 AC-109」+ 新增 AC-109..AC-112，
+      FEATURES（设置页能力矩阵/日志 SSE 降级/离线态/规则 query）与 UI.md 能力门禁同步。
+      CI：待填（ruff/mypy/compileall/`--check`/pytest）。
 - [ ] T-42 单规则命中统计（先由 probe 加计数）。
 - [x] T-43 审计日志表与查询端点（W18，AC-93）：
       1. `store.py` schema v4 新增 `audit_events(id AUTOINCREMENT, ts_ms, actor, method,

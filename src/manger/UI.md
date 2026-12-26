@@ -132,13 +132,20 @@ MANGER_UI_DIR=/opt/probe-ui/ui
 - 部署前置：`probe-helper.service` 运行中、BFF 用户 `probe-ui` 在 helper socket 的组里、
   `/xbits/etc` 与 `/xbits/etc/.revisions` 可写（均由 helper 以 root 完成）。
 - 能力门禁：`GET /settings` 的 `capabilities` 中 `edit_config/apply_config/restart_probe`
-  是**动态**的（W31/AC-107）：`MANGER_HELPER_SOCKET` 挂着 socket 时 `available=true`，
-  否则 `available=false` 且 `requires` 指向 `MANGER_HELPER_SOCKET`（`restart_probe` 在线时
-  `requires=HELPER_ALLOW_RESTART`）。UI 必须按 `available` 渲染：不可用时隐藏/禁用对应
-  按钮（配置页草稿编辑器只读），不要“点了才看到 503”；端点层面的 `503
-  helper_unavailable` 仍然可能（socket 在但没人监听），按错误码提示即可。
-  **已知待同步**：`ui/e2e-real/real-bff.spec.ts` 的「无 helper」用例目前仍期待配置编辑器
+  是**动态**的（W31/AC-107，W36/AC-109 升级）：先看 `MANGER_HELPER_SOCKET` 是否挂着
+  socket，再调 helper `version`（短超时 2s）取 `apply_enabled`/`restart_enabled`。
+  helper 不在线/不应答 → 三项 `available=false` 且 `requires` 指向
+  `MANGER_HELPER_SOCKET`；在线时 `edit_config`/`apply_config` 的 `available=apply_enabled`
+  （关闭时 `requires=HELPER_ALLOW_CONFIG_APPLY`），`restart_probe` 的
+  `available=restart_enabled`（`requires=HELPER_ALLOW_RESTART`）。旧 helper 没有开关字段时
+  回退到「socket 在即可用」，`requires` 仍写开关名（状态未知）。UI 必须按 `available`
+  渲染：不可用时隐藏/禁用对应按钮（配置页草稿编辑器只读），不要“点了才看到 503/501”；
+  端点层面的 `503 helper_unavailable` 仍然可能（探测之后 helper 才掉线），按错误码提示即可。
+  **已知待同步**：`ui/e2e-real/real-bff.spec.ts` 的「无 helper」用例仍期待配置编辑器
   可编辑（旧的硬编码 `available=true`），需在下一个 UI PR 随能力表改为「只读 + 提示」。
+  另：`GET /rules` 的 `id/src_ip/dst_ip/dst_port/proto` 已在 OpenAPI 声明为可选 query
+  参数（W36/AC-112），下一个 UI PR `npm run sync:openapi` 后可直接用生成类型，不要再
+  手写参数名。
 
 ## 契约与数据
 

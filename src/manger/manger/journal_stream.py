@@ -9,8 +9,8 @@
 - 子进程在**返回响应之前**启动：起不来就是 503，绝不先 200 再报错。
 - 每轮循环检查客户端是否已断开；断开即收尾，不留跟随 journald 的孤儿进程。
 - 收尾一律 terminate → 等 2s → kill；即使收尾协程已被取消，定时器兜底也会落刀。
-- 运行中非 0 退出或 stdout 读错误（管道断开、单行超上限）发一条 ``event: error``
-  再关闭，不静默断流；真正的 EOF / 正常退出仍然安静结束。
+- 运行中非 0 退出、退出码超时未知、或 stdout 读错误（管道断开、单行超上限）发一条
+  ``event: error`` 再关闭，不静默断流；真正的 EOF / 正常退出仍然安静结束。
 - 坏 JSON 行跳过而不是断流：journalctl 偶发夹杂非 JSON 行，不能因此让日志页黑屏。
 """
 
@@ -227,7 +227,7 @@ class JournalStream:
                 yield sse_frame(entry)
 
             code = await self._exit_code()
-            if code is not None and code != 0:
+            if code is None or code != 0:
                 await self._settle_stderr(drainer)
                 yield error_frame(self._exit_message(code))
         finally:
@@ -254,9 +254,17 @@ class JournalStream:
         # 纯子串匹配（大小写不敏感），与 GET /logs 的 q 完全同口径。
         return self.needle in entry.message.lower() or self.needle in entry.unit.lower()
 
-    def _exit_message(self, code: int) -> str:
+    def _exit_message(self, code: int | None) -> str:
+        """退出帧的 message；``code is None`` = stdout 已 EOF 但等不到退出码。"""
+
         detail = self.stderr_text()
-        message = f"journalctl exited with {code}"
+        if code is None:
+            message = (
+                "journalctl did not exit within "
+                f"{EXIT_WAIT_S:g}s after stdout closed (timeout); exit status is unknown"
+            )
+        else:
+            message = f"journalctl exited with {code}"
         return f"{message}: {detail}" if detail else message
 
     async def _pump_stdout(
@@ -305,6 +313,12 @@ class JournalStream:
             await asyncio.wait({drainer}, timeout=STDERR_SETTLE_S)
 
     async def _exit_code(self) -> int | None:
+        """等退出码；等不到（``EXIT_WAIT_S`` 超时）返回 ``None``——调用方必须发错误帧。
+
+        以前 ``None`` 被静默当成「正常结束」：日志页只看到流停了，运维拿不到任何
+        信号（QA S3）。现在由 ``_exit_message(None)`` 拼一条 timeout 的 ``logs_unavailable``。
+        """
+
         try:
             return await asyncio.wait_for(self.process.wait(), timeout=EXIT_WAIT_S)
         except TimeoutError:

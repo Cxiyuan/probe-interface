@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import socket
 import sqlite3
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -19,7 +23,7 @@ from manger.routes.settings import capabilities_for
 from manger.security import verify_password
 from manger.settings import Settings
 from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER, FakeProbe
-from tests.fake_helper import FakeHelper
+from tests.fake_helper import FakeHelper, default_result
 
 NEW_PASSWORD = "brand-new-passphrase"
 
@@ -31,16 +35,37 @@ HELPER_CAPABILITY_PATHS = {
     "restart_probe": "/api/ui/v1/system/restart",
 }
 HELPER_SOCKET_REQUIRES = "MANGER_HELPER_SOCKET (root helper socket is missing or not a socket)"
+HELPER_PROBE_REQUIRES = "MANGER_HELPER_SOCKET (root helper did not answer the version probe)"
+APPLY_REQUIRES = "HELPER_ALLOW_CONFIG_APPLY"
 RESTART_REQUIRES = "HELPER_ALLOW_RESTART"
 
 
+def version_result(**overrides: Any) -> dict[str, Any]:
+    """helper ``version`` 的默认结果（W35 带上 apply_enabled/restart_enabled）。"""
+
+    result = default_result("version", {})
+    result.update(overrides)
+    return result
+
+
 def build_app(
-    settings: Settings, fake_probe: FakeProbe, *, helper_socket: str
+    settings: Settings,
+    fake_probe: FakeProbe,
+    *,
+    helper_socket: str,
+    helper_timeout_s: float = 10.0,
 ) -> FastAPI:
     probe = ProbeClient(
         settings.probe_url, transport=httpx.MockTransport(fake_probe.handler)
     )
-    return create_app(replace(settings, helper_socket=helper_socket), probe=probe)
+    return create_app(
+        replace(
+            settings,
+            helper_socket=helper_socket,
+            helper_timeout_s=helper_timeout_s,
+        ),
+        probe=probe,
+    )
 
 
 def login(client: TestClient) -> str:
@@ -154,23 +179,125 @@ def test_settings_capability_matrix(
         assert by_id[blocked]["requires"]
 
 
-# ---- QA S3：能力矩阵按 helper socket 是否存在动态计算 -------------------------
+# ---- QA S2/S3：能力矩阵按 helper socket + version 开关动态计算 -------------------
 
 
-def test_helper_capabilities_are_available_when_socket_exists(
-    helper_client: TestClient, helper_csrf: str
+def test_helper_capabilities_are_available_when_switches_are_on(
+    helper_client: TestClient, helper_csrf: str, fake_helper: FakeHelper
 ) -> None:
-    """helper 挂上 socket → 三项恢复 available=true；restart 仍注明开关依赖。"""
+    """helper 在线且两个开关都打开 → 三项 available=true；requires 写明开关变量名。"""
 
+    fake_helper.results["version"] = version_result(
+        apply_enabled=True, restart_enabled=True
+    )
     by_id = _capabilities(helper_client)
     for capability, path in HELPER_CAPABILITY_PATHS.items():
         item = by_id[capability]
         assert item["available"] is True, capability
         assert item["path"] == path
-    assert by_id["edit_config"]["requires"] is None
-    assert by_id["apply_config"]["requires"] is None
-    # 重启的具体开关在 helper（HELPER_ALLOW_RESTART=0 → 501 unsupported），能力表只写依赖。
+    assert by_id["edit_config"]["requires"] == APPLY_REQUIRES
+    assert by_id["apply_config"]["requires"] == APPLY_REQUIRES
     assert by_id["restart_probe"]["requires"] == RESTART_REQUIRES
+    # 每次 GET /settings 只探一次 helper，且动作是白名单里的 version。
+    assert len(fake_helper.calls("version")) == 1
+    assert fake_helper.params_of("version") == [{}]
+
+
+def test_helper_capabilities_follow_the_two_switches(
+    helper_client: TestClient, helper_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """开关单独关闭只影响对应能力（socket 仍在线，不得连带降级）。"""
+
+    # apply 关闭、restart 打开：edit/apply 不可用，restart 可用。
+    fake_helper.results["version"] = version_result(
+        apply_enabled=False, restart_enabled=True
+    )
+    by_id = _capabilities(helper_client)
+    for capability in ("edit_config", "apply_config"):
+        assert by_id[capability]["available"] is False, capability
+        assert by_id[capability]["requires"] == APPLY_REQUIRES
+    assert by_id["restart_probe"]["available"] is True
+    assert by_id["restart_probe"]["requires"] == RESTART_REQUIRES
+
+    # 反过来：apply 打开、restart 关闭。默认 fixture 就是这个组合。
+    fake_helper.results["version"] = version_result(
+        apply_enabled=True, restart_enabled=False
+    )
+    by_id = _capabilities(helper_client)
+    for capability in ("edit_config", "apply_config"):
+        assert by_id[capability]["available"] is True, capability
+        assert by_id[capability]["requires"] == APPLY_REQUIRES
+    assert by_id["restart_probe"]["available"] is False
+    assert by_id["restart_probe"]["requires"] == RESTART_REQUIRES
+    # 其他能力不受 helper 开关影响。
+    assert by_id["change_password"]["available"] is True
+    assert by_id["view_config"]["available"] is True
+
+
+def test_helper_capabilities_fall_back_to_socket_without_switch_fields(
+    helper_client: TestClient, helper_csrf: str, fake_helper: FakeHelper
+) -> None:
+    """旧 helper（W35 之前）没有开关字段：回退到「socket 在就可用」，开关状态未知。"""
+
+    fake_helper.results["version"] = {
+        "helper_version": "0.0.9",
+        "probe_version": None,
+        "probe_error": None,
+    }
+    by_id = _capabilities(helper_client)
+    for capability in HELPER_CAPABILITY_PATHS:
+        assert by_id[capability]["available"] is True, capability
+    # 未知不等于已打开：requires 仍然写明要打开哪个变量。
+    assert by_id["edit_config"]["requires"] == APPLY_REQUIRES
+    assert by_id["apply_config"]["requires"] == APPLY_REQUIRES
+    assert by_id["restart_probe"]["requires"] == RESTART_REQUIRES
+
+
+def test_helper_capabilities_timeout_degrades_without_blocking_settings(
+    settings: Settings, fake_probe: FakeProbe, fake_helper: FakeHelper
+) -> None:
+    """helper 卡死：用短超时降级，/settings 仍然 200 且不被 10s 超时拖住。"""
+
+    fake_helper.delay_s = 0.6
+    app = build_app(
+        settings,
+        fake_probe,
+        helper_socket=fake_helper.path,
+        helper_timeout_s=0.15,
+    )
+    with TestClient(app) as client:
+        login(client)
+        started = time.monotonic()
+        response = client.get(f"{API}/settings")
+        elapsed = time.monotonic() - started
+    assert response.status_code == 200
+    by_id = {item["id"]: item for item in response.json()["capabilities"]}
+    for capability in HELPER_CAPABILITY_PATHS:
+        assert by_id[capability]["available"] is False, capability
+        assert by_id[capability]["requires"] == HELPER_PROBE_REQUIRES
+    assert elapsed < 3  # 用 0.15s 的配置超时，而不是 10s 默认值
+
+
+def test_helper_capabilities_dead_socket_degrades_the_three(
+    settings: Settings, fake_probe: FakeProbe, fake_helper: FakeHelper
+) -> None:
+    """socket 文件在但没人监听（崩溃残留）：三项降级，requires 说清是没人应答。"""
+
+    dead = Path(fake_helper.path).with_name("dead-helper.sock")
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(dead))
+    finally:
+        server.close()  # 只留 socket 文件：再连就是 ECONNREFUSED
+    app = build_app(settings, fake_probe, helper_socket=str(dead))
+    with TestClient(app) as client:
+        login(client)
+        response = client.get(f"{API}/settings")
+    assert response.status_code == 200
+    by_id = {item["id"]: item for item in response.json()["capabilities"]}
+    for capability in HELPER_CAPABILITY_PATHS:
+        assert by_id[capability]["available"] is False, capability
+        assert by_id[capability]["requires"] == HELPER_PROBE_REQUIRES
 
 
 def test_helper_capabilities_ignore_a_stale_regular_file(
@@ -192,13 +319,14 @@ def test_helper_capabilities_ignore_a_stale_regular_file(
 def test_capabilities_for_only_rewrites_helper_entries(
     settings: Settings, tmp_path: Path
 ) -> None:
-    """纯函数层：没有 socket 时只有 helper 三项变化，其余能力原样（结构不变）。"""
+    """纯函数层：没有 socket 时只有 helper 三项变化（不建连接），结构不变。"""
 
     missing = replace(settings, helper_socket=str(tmp_path / "none.sock"))
-    items = capabilities_for(missing)
+    items = asyncio.run(capabilities_for(missing))
     by_id = {item["id"]: item for item in items}
     assert by_id["change_password"]["available"] is True
     assert by_id["restart_probe"]["available"] is False
+    assert by_id["restart_probe"]["requires"] == HELPER_SOCKET_REQUIRES
     assert by_id["upgrade"]["available"] is False
     # 每项字段集合固定，UI 的类型不会因为动态计算而漂。
     for item in items:

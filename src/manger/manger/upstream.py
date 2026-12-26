@@ -1,7 +1,7 @@
 """上游调用封装：把 probe 的两种结果（可用/不可用）统一成两种形态。
 
-- ``safe_get``：给聚合端点用。探针不可达/响应不可信（被截断、坏 JSON）时返回
-  ``{"available": False, ...}``，让 UI 渲染离线态，而不是收到 5xx。
+- ``safe_get``：给聚合端点用。探针不可达/响应不可信（被截断、坏 JSON、**不是 JSON
+  对象**）时返回 ``{"available": False, ...}``，让 UI 渲染离线态，而不是收到 5xx。
 - ``forward``：给代理端点用。上游 4xx 的 code/message 原样透传（校验错误必须
   让前端看到 probe 的真实原因），传输失败或响应不可解析才映射成 502/504。
 
@@ -39,8 +39,23 @@ async def safe_get(probe: ProbeClient, path: str) -> dict[str, Any]:
         }
     if result.status != 200:
         return {"available": False, "data": None, "error": _upstream_error(result)}
-    payload = result.body if isinstance(result.body, Mapping) else {}
-    return {"available": True, "data": dict(payload), "error": None}
+    if not isinstance(result.body, Mapping):
+        # JSON 数组/标量是合法 JSON，但不是聚合端点能用的数据源：概览/系统/版本页都按
+        # 对象字段取值，拿到数组只会全 ``None`` →「假在线」（QA S3）。所以只有 JSON
+        # 对象才是 ``available=true``，其它形状按契约破裂报 ``probe_invalid_response``。
+        shape = type(result.body).__name__
+        return {
+            "available": False,
+            "data": None,
+            "error": {
+                "code": "probe_invalid_response",
+                "message": (
+                    f"probe {path} returned a JSON {shape}; "
+                    "aggregate endpoints require a JSON object"
+                ),
+            },
+        }
+    return {"available": True, "data": dict(result.body), "error": None}
 
 
 async def forward(

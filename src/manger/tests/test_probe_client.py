@@ -10,6 +10,7 @@ import httpx
 import pytest
 
 from manger.probe_client import ProbeClient, ProbeError, registered_path
+from manger.upstream import safe_get
 
 BASE_URL = "http://127.0.0.1:8787"
 
@@ -139,8 +140,12 @@ def test_invalid_utf8_json_body_raises_probe_invalid_response() -> None:
     assert caught.value.code == "probe_invalid_response"
 
 
-def test_json_array_body_is_still_accepted() -> None:
-    """fail-closed 只针对“不是 JSON”：合法 JSON 数组原样返回（不包 dict）。"""
+def test_json_array_body_is_parsed_but_not_available_for_aggregates() -> None:
+    """传输层不在乎 JSON 形状；但聚合端点只接受**对象**（QA S3）。
+
+    以前数组也是 ``available=true``：概览拿不到任何字段，页面于是「假在线」。
+    ``safe_get`` 现在把它降级成 ``probe_invalid_response``，数组/标量一视同仁。
+    """
 
     client = _client(
         _sync_handler(
@@ -154,6 +159,49 @@ def test_json_array_body_is_still_accepted() -> None:
     result = asyncio.run(client.call("GET", "/api/v1/health"))
     assert result.status == 200
     assert result.body == [1, 2]
+
+    aggregate = asyncio.run(safe_get(client, "/api/v1/health"))
+    assert aggregate["available"] is False
+    assert aggregate["data"] is None
+    assert aggregate["error"]["code"] == "probe_invalid_response"
+    assert "JSON list" in aggregate["error"]["message"]
+
+
+def test_scalar_json_body_is_not_available_for_aggregates() -> None:
+    """标量（`"text"`/`42`/`null`）同理：合法 JSON 但不是可用数据源。"""
+
+    for raw in (b'"text"', b"42", b"null"):
+        client = _client(
+            _sync_handler(
+                httpx.Response(
+                    200, content=raw, headers={"content-type": "application/json"}
+                )
+            )
+        )
+        aggregate = asyncio.run(safe_get(client, "/api/v1/stats"))
+        assert aggregate["available"] is False, raw
+        assert aggregate["error"]["code"] == "probe_invalid_response", raw
+        assert "aggregate endpoints require a JSON object" in aggregate["error"][
+            "message"
+        ]
+
+
+def test_json_object_body_is_available_for_aggregates() -> None:
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b'{"status": "ok"}',
+                headers={"content-type": "application/json"},
+            )
+        )
+    )
+    aggregate = asyncio.run(safe_get(client, "/api/v1/health"))
+    assert aggregate == {
+        "available": True,
+        "data": {"status": "ok"},
+        "error": None,
+    }
 
 
 def test_broken_json_raises_probe_invalid_response() -> None:

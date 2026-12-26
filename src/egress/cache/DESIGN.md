@@ -360,19 +360,19 @@ WP0 需给出：
 ### 11.7 测试与 F1–F15 覆盖
 
 CI：`zeek-writer`（writer-core ASan/UBSan + writer-e2e）、`zeek-ndpi`、`ci`；运行链接见 PR 描述。
-实现 head `036272e` 的实测结果（其后仅回填本节与 F 表，不改代码）：
+实现 head `d2439a3` 的实测结果（其后仅回填本节与 F 表，不改代码）：
 
-- `zeek-writer` run [51927352113](https://github.com/Cxiyuan/probe/actions/runs/51927352113)：
-  writer-core（共 68 个用例：crypto 8、cache 20、writer 28（含 11 个缓存场景）、protocol 12；
+- `zeek-writer` run [51995882838](https://github.com/Cxiyuan/probe/actions/runs/51995882838)：
+  writer-core（共 71 个用例：crypto 8、cache 23、writer 28（含 11 个缓存场景）、protocol 12；
   非 sanitized 与 ASan/UBSan 两轮）✅、writer-e2e（真实 Zeek → connector → mock Kafka，
   B/C/恢复三阶段）✅。PR 触发的同一 head run
-  [51927357793](https://github.com/Cxiyuan/probe/actions/runs/51927357793) 同样全绿。
-- `zeek-ndpi` run [51927352105](https://github.com/Cxiyuan/probe/actions/runs/51927352105)：
+  [51995891787](https://github.com/Cxiyuan/probe/actions/runs/51995891787) 同样全绿。
+- `zeek-ndpi` run [51995882869](https://github.com/Cxiyuan/probe/actions/runs/51995882869)：
   image-smoke、plugin-sanitizer（ASan+UBSan）、plugin-clang-tidy ✅（PR run
-  [51927357845](https://github.com/Cxiyuan/probe/actions/runs/51927357845) 同）。
-- `ci` run [51927351960](https://github.com/Cxiyuan/probe/actions/runs/51927351960)：全部 16 个 job ✅
+  [51995891838](https://github.com/Cxiyuan/probe/actions/runs/51995891838) 同）。
+- `ci` run [51995882762](https://github.com/Cxiyuan/probe/actions/runs/51995882762)：全部 16 个 job ✅
   （含 sanitizer、clang-tidy、secret-scan、connector-e2e；PR run
-  [51927357816](https://github.com/Cxiyuan/probe/actions/runs/51927357816) 同）。
+  [51995891811](https://github.com/Cxiyuan/probe/actions/runs/51995891811) 同）。
 
 | 编号 | 本切片覆盖 | 证据（单测/ e2e） |
 | --- | --- | --- |

@@ -4,10 +4,19 @@
 传输错误映射：超时 → 504 probe_timeout，连接失败 → 502 probe_unreachable。
 上游 4xx 不当成传输错误，交给路由按 probe 语义透传。
 
-响应体被 BFF 上限截断，或者声明了 ``content-type: application/json`` 却解析不出
-JSON：两者都是「probe 坏了/契约破了」，不是「probe 说了一个错误」，所以统一抛
+响应体被 BFF 上限截断、``content-type`` 不是 JSON、或 JSON 解析失败：三者都是
+「probe 坏了/契约破了」，不是「probe 说了一个错误」，所以统一抛
 ``ProbeError(502, "probe_invalid_response")``，而不是把它包成 ``{"raw": ...}`` 让
-上层当成功数据源（QA P1）。非 JSON 的 content-type 仍然保留 ``raw`` 摘要。
+上层当成功数据源（QA P1/S2）。
+
+这里没有「合法的非 JSON 200」：本模块登记的每条 probe 路由（``/api/v1/health``、
+``/engines``、``/stats``、``/config/effective``、``/engines/zeek/check``、``/filters*``）
+在 probe 侧都走 ``write_json``（``src/modules/api/api_module.cpp``），连 401/404/405 的
+错误封套也是 ``application/json``。所以在 ``call()`` 上见到 ``text/html`` 只能是反代/
+门户错误页或探针被换成了别的服务——一律 fail-closed。
+
+那为什么以前保留 ``raw``？``safe_get`` 会把任何 dict 当 ``available=true``：一张 HTML
+错误页就能让概览「假在线」、让 ``/config`` 把 HTML 透传给 UI（QA S2）。
 """
 
 from __future__ import annotations
@@ -74,17 +83,17 @@ class ProbeResult:
 
 
 def _decode(content_type: str, raw: bytes, truncated: bool) -> Any:
-    """把上游响应体变成 JSON；截断/坏 JSON 是上游契约破，不降级成 ``raw``。
+    """把上游响应体变成 JSON；截断 / 非 JSON / 坏 JSON 一律 ``probe_invalid_response``。
 
     - ``truncated``：超过 ``max_body`` 被截断，下游拿到的是半截数据，不能当成功；
-    - JSON content-type 但解析失败：同样无法信任，也不得让 ``{"raw": ...}``
-      伪装成正常响应（UI/aggregate 会当它是 health/stats 数据）。
+    - 非 JSON 的 content-type：已登记的 probe 端点全部声明 ``application/json``，
+      所以这不是 probe 的合法响应，而是代理/门户错误页或「探针被换成别的服务」；
+    - 声明 JSON 却解析失败（含非法 UTF-8、超长整数、嵌套过深）：同样无法信任。
 
-    非 JSON 的 content-type（例如 ``text/plain``）保留 ``raw`` 摘要：那本来就是
-    非结构化内容，不声明 JSON 契约。
+    三者都不降级成 ``{"raw": ...}``：``safe_get`` 会把 dict 当 ``available=true``
+    （概览假在线），``forward`` 会把 HTML 原样透传给 UI（QA S2）。
     """
 
-    text = raw.decode("utf-8", errors="replace")
     if truncated:
         raise ProbeError(
             502,
@@ -92,11 +101,20 @@ def _decode(content_type: str, raw: bytes, truncated: bool) -> Any:
             "probe response was truncated by the BFF body limit; refusing to use a "
             "partial body as a successful response",
         )
+    # 子串判定而不是全等：`application/json; charset=utf-8` 与 `application/problem+json`
+    # 都是 JSON；媒体类型参数不影响正文解析。
     if "json" not in content_type.lower():
-        return {"raw": text[:4096]}
+        declared = content_type.strip() or "<missing>"
+        raise ProbeError(
+            502,
+            "probe_invalid_response",
+            f"probe returned a non-JSON content-type ({declared}); "
+            "registered probe endpoints always answer application/json",
+        )
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, ValueError) as exc:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError / UnicodeDecodeError 都是 ValueError；超长整数也是。
         raise ProbeError(
             502,
             "probe_invalid_response",

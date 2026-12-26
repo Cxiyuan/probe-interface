@@ -3,10 +3,18 @@
 P0 只开放「改自己的口令」；配置编辑/应用/重启经由 root helper（v2）执行，
 BFF 不持 root；helper 不在线时对应端点返回 503，UI 按错误码提示。
 用 capabilities 显式告知 UI 依赖什么，避免设置页出现点了没反应的按钮。
+
+能力矩阵中的 helper 三项（``edit_config``/``apply_config``/``restart_probe``）是
+**动态**的（QA S3）：以前恒为 ``available=true``，helper 没装/没启时 UI 仍显示可用，
+点下去只看到 503。现在按 ``MANGER_HELPER_SOCKET`` 是否真的挂着 socket 判定；
+``restart_probe`` 的“重启开关”仍然由 helper 自己表达（关闭时 501 ``unsupported``，
+取决于 ``HELPER_ALLOW_RESTART``），能力表只把依赖写在 ``requires`` 里。
 """
 
 from __future__ import annotations
 
+import os
+import stat
 import time
 from typing import Any
 
@@ -27,6 +35,7 @@ from manger.routes.deps import (
     verify_password_guarded,
 )
 from manger.schemas import ChangePasswordResponse, SettingsResponse
+from manger.settings import Settings
 
 router = APIRouter(
     prefix="/api/ui/v1",
@@ -51,18 +60,23 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": None,
     },
     {
+        # 由 root helper v2 提供；`available`/`requires` 在 capabilities_for() 里按
+        # helper socket 是否挂上改写（默认值只在 helper 在线时生效）。
         "id": "edit_config",
         "available": True,
         "path": "/api/ui/v1/config/draft",
         "requires": None,
     },
     {
+        # 同上：helper 不在线 → available=false + requires 指向 MANGER_HELPER_SOCKET。
         "id": "apply_config",
         "available": True,
         "path": "/api/ui/v1/config/apply",
         "requires": None,
     },
     {
+        # helper 在线只代表“能调”：真正的重启开关是 helper 的 HELPER_ALLOW_RESTART
+        # （关闭时 helper 回 501 unsupported），所以在线时 requires 仍然注明它。
         "id": "restart_probe",
         "available": True,
         "path": "/api/ui/v1/system/restart",
@@ -109,6 +123,55 @@ CAPABILITIES: tuple[dict[str, Any], ...] = (
         "requires": "probe limited capture session (P2)",
     },
 )
+
+# 由 root helper v2 提供的能力：socket 不在 = 未部署，动作不可用。
+HELPER_CAPABILITIES: frozenset[str] = frozenset(
+    {"edit_config", "apply_config", "restart_probe"}
+)
+HELPER_SOCKET_REQUIRES = "MANGER_HELPER_SOCKET (root helper socket is missing or not a socket)"
+RESTART_REQUIRES = "HELPER_ALLOW_RESTART"
+
+
+def helper_socket_ready(path: str) -> bool:
+    """helper socket 是否已经挂上（部署探测，不做连接）。
+
+    只看 ``stat``：``GET /settings`` 是设置页每次进入都要拉的读路径，不能因为 helper
+    卡死而连带变慢（连接探测要等超时），也不应该为了让 helper 多一条空连接而打扰它。
+    真正的“它还活着吗”由调用时的 ``503 helper_unavailable`` 表达，误报方向也是保守的
+    （socket 在但没人监听 → 按钮可点，点了得到 503 提示）。
+
+    判定用 ``S_ISSOCK``：崩溃后残留的普通文件不应该被当成 helper。
+    """
+
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:  # ENOENT/EACCES/ENOTDIR 等：都当作“没有 helper”
+        return False
+
+
+def capabilities_for(settings: Settings) -> list[dict[str, Any]]:
+    """把静态能力表按当前部署状态拍平成响应里的 ``capabilities``。
+
+    每项结构保持不变（``id``/``available``/``path``/``requires``），UI 不需要改代码。
+    """
+
+    helper_ready = helper_socket_ready(settings.helper_socket)
+    items: list[dict[str, Any]] = []
+    for capability in CAPABILITIES:
+        item = dict(capability)
+        if item["id"] in HELPER_CAPABILITIES:
+            if helper_ready:
+                item["available"] = True
+                # restart 的具体开关在 helper（HELPER_ALLOW_RESTART=0 → 501 unsupported），
+                # 能力表只负责告知 UI 依赖什么。
+                item["requires"] = (
+                    RESTART_REQUIRES if item["id"] == "restart_probe" else None
+                )
+            else:
+                item["available"] = False
+                item["requires"] = HELPER_SOCKET_REQUIRES
+        items.append(item)
+    return items
 
 
 class PasswordChangeBody(BaseModel):
@@ -164,7 +227,7 @@ async def read_settings(request: Request) -> dict[str, Any]:
             "stream_max": settings.log_stream_max,
             "active_streams": state.log_streams_active,
         },
-        "capabilities": [dict(item) for item in CAPABILITIES],
+        "capabilities": capabilities_for(settings),
     }
 
 

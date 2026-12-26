@@ -199,6 +199,35 @@ def test_stats_invalid_probe_response_is_502(
     assert response.json()["error"]["code"] == "probe_invalid_response"
 
 
+def test_overview_marks_non_json_probe_response_unavailable(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """QA S2：probe 回 200 + HTML（反代登录页）不能把概览当成在线。"""
+
+    fake_probe.non_json_content_type = "text/html; charset=utf-8"
+    response = client.get(f"{API}/overview")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["probe"]["available"] is False
+    assert payload["probe"]["health"] is None
+    assert payload["probe"]["engines"] is None
+    assert payload["probe"]["stats"] is None
+    assert payload["probe"]["error"]["code"] == "probe_invalid_response"
+    # HTML 正文绝不能出现在响应里（那里可能是登录页/反代信息）。
+    assert "<!doctype html>" not in response.text
+
+
+def test_stats_non_json_probe_response_is_502(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """QA S2：透传端点见非 JSON 200 一律 502，不得包成 ``{"data": html}``。"""
+
+    fake_probe.non_json_content_type = "text/html"
+    response = client.get(f"{API}/stats")
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "probe_invalid_response"
+
+
 def test_history_reports_sampling(
     client: TestClient,
     app: FastAPI,

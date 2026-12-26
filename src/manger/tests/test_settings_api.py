@@ -3,24 +3,91 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from manger.app import create_app
+from manger.probe_client import ProbeClient
 from manger.routes.deps import state_of
+from manger.routes.settings import capabilities_for
 from manger.security import verify_password
-from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER
+from manger.settings import Settings
+from tests.conftest import ADMIN_PASSWORD, API, CSRF_HEADER, FakeProbe
+from tests.fake_helper import FakeHelper
 
 NEW_PASSWORD = "brand-new-passphrase"
 
 BLOCKED_CAPABILITIES = ("pcap_diagnostics",)
-# 配置写路径由 root helper v2 支持：能力表里 available=true 并给出 BFF 路径。
-HELPER_CAPABILITIES = {
+# 配置写路径由 root helper v2 支持：helper 在线时 available=true 并给出 BFF 路径。
+HELPER_CAPABILITY_PATHS = {
     "edit_config": "/api/ui/v1/config/draft",
     "apply_config": "/api/ui/v1/config/apply",
     "restart_probe": "/api/ui/v1/system/restart",
 }
+HELPER_SOCKET_REQUIRES = "MANGER_HELPER_SOCKET (root helper socket is missing or not a socket)"
+RESTART_REQUIRES = "HELPER_ALLOW_RESTART"
+
+
+def build_app(
+    settings: Settings, fake_probe: FakeProbe, *, helper_socket: str
+) -> FastAPI:
+    probe = ProbeClient(
+        settings.probe_url, transport=httpx.MockTransport(fake_probe.handler)
+    )
+    return create_app(replace(settings, helper_socket=helper_socket), probe=probe)
+
+
+def login(client: TestClient) -> str:
+    response = client.post(f"{API}/auth/login", json={"password": ADMIN_PASSWORD})
+    assert response.status_code == 200, response.text
+    token = response.json()["csrf_token"]
+    assert isinstance(token, str)
+    return token
+
+
+@pytest.fixture()
+def helperless_client(
+    settings: Settings, fake_probe: FakeProbe, tmp_path: Path
+) -> Iterator[TestClient]:
+    """helper socket 确定不存在的实例（不用 ``/run`` 碰运气）。"""
+
+    app = build_app(
+        settings, fake_probe, helper_socket=str(tmp_path / "no-helper.sock")
+    )
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture()
+def helperless_csrf(helperless_client: TestClient) -> str:
+    return login(helperless_client)
+
+
+@pytest.fixture()
+def helper_client(
+    settings: Settings, fake_probe: FakeProbe, fake_helper: FakeHelper
+) -> Iterator[TestClient]:
+    """helper 真的挂着 Unix socket 的实例（conftest 负责短路径与清理）。"""
+
+    app = build_app(settings, fake_probe, helper_socket=fake_helper.path)
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture()
+def helper_csrf(helper_client: TestClient) -> str:
+    return login(helper_client)
+
+
+def _capabilities(client: TestClient) -> dict[str, dict[str, object]]:
+    payload = client.get(f"{API}/settings").json()
+    return {item["id"]: item for item in payload["capabilities"]}
 
 
 def test_settings_shape(client: TestClient, csrf: str) -> None:
@@ -50,9 +117,10 @@ def test_settings_shape(client: TestClient, csrf: str) -> None:
     assert payload["logs"]["active_streams"] == 0
 
 
-def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
-    capabilities = client.get(f"{API}/settings").json()["capabilities"]
-    by_id = {item["id"]: item for item in capabilities}
+def test_settings_capability_matrix(
+    helperless_client: TestClient, helperless_csrf: str
+) -> None:
+    by_id = _capabilities(helperless_client)
     assert by_id["change_password"]["available"] is True
     assert by_id["change_password"]["path"] == "/api/ui/v1/settings/password"
     assert by_id["view_config"]["available"] is True
@@ -73,14 +141,68 @@ def test_settings_capability_matrix(client: TestClient, csrf: str) -> None:
     assert by_id["upgrade"]["requires"] == (
         "release artifacts + helper upgrade.probe (T-41)"
     )
-    for capability, path in HELPER_CAPABILITIES.items():
-        assert by_id[capability]["available"] is True
-        assert by_id[capability]["path"] == path
-        assert by_id[capability]["requires"] is None
+    # QA S3：helper 三项是动态的。socket 不存在时不得再写死 available=true，
+    # 而要告诉 UI 缺哪个环境变量（path 仍然保留，UI 据此拼按钮）。
+    for capability, path in HELPER_CAPABILITY_PATHS.items():
+        item = by_id[capability]
+        assert item["path"] == path
+        assert item["available"] is False
+        assert item["requires"] == HELPER_SOCKET_REQUIRES
     for blocked in BLOCKED_CAPABILITIES:
         assert by_id[blocked]["available"] is False
         assert by_id[blocked]["path"] is None
         assert by_id[blocked]["requires"]
+
+
+# ---- QA S3：能力矩阵按 helper socket 是否存在动态计算 -------------------------
+
+
+def test_helper_capabilities_are_available_when_socket_exists(
+    helper_client: TestClient, helper_csrf: str
+) -> None:
+    """helper 挂上 socket → 三项恢复 available=true；restart 仍注明开关依赖。"""
+
+    by_id = _capabilities(helper_client)
+    for capability, path in HELPER_CAPABILITY_PATHS.items():
+        item = by_id[capability]
+        assert item["available"] is True, capability
+        assert item["path"] == path
+    assert by_id["edit_config"]["requires"] is None
+    assert by_id["apply_config"]["requires"] is None
+    # 重启的具体开关在 helper（HELPER_ALLOW_RESTART=0 → 501 unsupported），能力表只写依赖。
+    assert by_id["restart_probe"]["requires"] == RESTART_REQUIRES
+
+
+def test_helper_capabilities_ignore_a_stale_regular_file(
+    settings: Settings, fake_probe: FakeProbe, tmp_path: Path
+) -> None:
+    """路径上是普通文件（崩溃残留）不算 helper：仍报缺 socket，不让按钮假可点。"""
+
+    stale = tmp_path / "helper.sock"
+    stale.write_text("not a socket", encoding="utf-8")
+    app = build_app(settings, fake_probe, helper_socket=str(stale))
+    with TestClient(app) as client:
+        login(client)
+        by_id = _capabilities(client)
+    for capability in HELPER_CAPABILITY_PATHS:
+        assert by_id[capability]["available"] is False
+        assert by_id[capability]["requires"] == HELPER_SOCKET_REQUIRES
+
+
+def test_capabilities_for_only_rewrites_helper_entries(
+    settings: Settings, tmp_path: Path
+) -> None:
+    """纯函数层：没有 socket 时只有 helper 三项变化，其余能力原样（结构不变）。"""
+
+    missing = replace(settings, helper_socket=str(tmp_path / "none.sock"))
+    items = capabilities_for(missing)
+    by_id = {item["id"]: item for item in items}
+    assert by_id["change_password"]["available"] is True
+    assert by_id["restart_probe"]["available"] is False
+    assert by_id["upgrade"]["available"] is False
+    # 每项字段集合固定，UI 的类型不会因为动态计算而漂。
+    for item in items:
+        assert set(item) == {"id", "available", "path", "requires"}
 
 
 def test_settings_has_no_secrets(client: TestClient, csrf: str) -> None:

@@ -171,8 +171,9 @@
 
 参数与 `GET /logs` 完全同口径（`level`/`since`/`q`/`lines`），只是把「一次性读取」
 换成「先回放 `lines` 行再尾随」。降级也同口径：journalctl 起不来时**在开始发送流之前**
-返回 `503 logs_unavailable`；运行中非 0 退出发一条 `event: error` 再关闭，
-不会假装流还在。
+返回 `503 logs_unavailable`；运行中非 0 退出、或 stdout 读错误（管道断开 / 单行超过
+1 MiB 缓冲上限）都发一条 `event: error`（`code="logs_unavailable"`，message 带错误
+原因）再关闭，不会假装流还在，也不会把读错误当成 EOF 静默收流（QA S3）。
 
 并发口径（QA S3）：整个 BFF 同时最多 `MANGER_LOG_STREAM_MAX` 条流（默认 4，校验
 1..32），每条流对应一个 `journalctl --follow` 子进程；名额满时新请求直接
@@ -235,7 +236,9 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   `Transfer-Encoding: chunked` 都算「有正文」，chunked 写请求同样必须带 JSON 头。
 - 离线态：探针不可达时 `GET /overview` 仍是 200，`probe.available=false`、
   `probe.error.code` 为 `probe_unreachable` / `probe_timeout` / `probe_invalid_response`
-  （后者= probe 回了 200 但正文被截断或不是合法 JSON：**不可信**，不是「数据为空」）。
+  （后者= probe 回了 200 但正文被截断、content-type 不是 JSON（如反代/门户的 HTML
+  错误页）、或不是合法 JSON：**不可信**，不是「数据为空」；透传端点遇到同样情况回
+  502，不把 HTML 当 `data` 交给 UI）。
   UI **保留上次成功数据**，
   打「离线/过期标记」（不清空页面、不跳错误页）；恢复后下一次轮询自动回在线。
   同一条规则适用于 `/version`：probe/helper 任一侧掉线仍 200，按 `probe.reachable`
@@ -248,8 +251,11 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 - 日志：`limit` 是过滤前的抓取上限，带 `q` 时返回条数可以更少；
   `limit` 也有上限（默认 500）。
 - 设置页：只按 `capabilities` 渲染；`available=false` 的项显示 `requires` 文案，
-  不渲染可点击按钮。`view_config/edit_config/apply_config/restart_probe` 均为
-  `available=true` 并给出 BFF 路径；helper 不在线时端点返回 503，由 UI 提示。
+  不渲染可点击按钮。`view_config` 恒可用；`edit_config`/`apply_config`/`restart_probe`
+  是**动态**的（看 `MANGER_HELPER_SOCKET` 是否挂着 socket）：helper 不在线时
+  `available=false` + `requires` 指向 `MANGER_HELPER_SOCKET`，在线时 `available=true`
+  并给出 BFF 路径（`restart_probe` 的 `requires` 仍写 `HELPER_ALLOW_RESTART`，开关关闭时
+  helper 回 `501`）。端点层面的 helper 掉线仍是 `503 helper_unavailable`，由 UI 提示。
 - 配置页（第六个闭环）：
   - 草稿正文上限 48 KiB（UTF-8 字节）；超限/非 JSON/非对象 → `400 invalid_draft`。
   - 校验失败是 **200 + `valid=false`**（probe 的 `--check-config` 退出 2）；只有 helper
@@ -261,16 +267,24 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
   - `502 helper_error` 且 `error.detail.applied=true` 表示**配置已落盘、仅重启失败**，
     不要提示“未写入”；`501 helper_unsupported` 表示 helper 的 apply/restart 开关关闭。
 
-## 规则导入 / 导出口径（W28 QA）
+## 规则导入 / 导出口径（W28 QA + W31 QA S1）
 
 - `GET /rules` 与 `GET /rules/export` 都要求 probe 的 `rules` 是**数组**：不是数组
   （对象/字符串/null/缺字段）一律 `502 probe_invalid_response`，
   `error.detail={"upstream_field":"rules","expected":"list"}`。导出不再用 `count=0`
   兜底——那会让用户以为规则被清空了。
+- 导出文件里的每条规则带 `id/created_at/updated_at`。`POST /rules/import` 把这三个当
+  **只读字段**：接受但剥离，**不**发给 probe（probe 的 `parse_rule_input` 只认
+  `src_ip/dst_ip/dst_port/proto`，多一个键就 400 unknown field）。因此「导出 → 导入」
+  可以原样回灌（整个导出文件直接当导入体也行，顶层 `schema/exported_at/count` 被忽略）：
+  正式导入 `created` = 文件条数，probe 每个写请求只有四字段。
+- 只读字段是**唯一**的豁免；其它未知字段仍然 `400 invalid_import`，`detail.unknown`
+  只列真正的入侵字段（不含 `id/created_at/updated_at`）。
 - `POST /rules/import` 的 `dry_run=true` **只**跑 BFF 的形状校验（字段白名单/`dst_port`
   类型），不调 probe：响应带 `validation="shape_only"`，逐条 `{"index","ok","shape_ok"}`。
   `ok` 保持原义以兼容现有 UI，但它**不**代表 probe 的语义校验会放行（`proto` 白名单等
   只有真导入时由 probe 判定）。真导入响应不带 `validation`/`shape_ok`。
+- `id` 不回写：导入永远是**新建**规则（probe 分配新 id），不按导出文件里的旧 id 覆盖。
 
 ## 与 probe 主线的顺序关系
 
@@ -291,7 +305,7 @@ helper 侧还有一道 `max_content_bytes` 闸门（由 helper 的帧上限推�
 | `GET/PUT/DELETE /api/ui/v1/rules/{id}` | `/api/v1/filters/{id}` | 语义一致 |
 | `POST /api/ui/v1/rules/delete` | `POST /api/v1/filters/delete` | 本地先校验 ids |
 | `GET /api/ui/v1/rules/export` | `GET /api/v1/filters` | 全量包装 |
-| `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果 |
+| `POST /api/ui/v1/rules/import` | `POST /api/v1/filters` × N | 逐条，返回每条结果；剥离只读字段 `id/created_at/updated_at`，下发只有四字段 |
 | `GET /api/ui/v1/overview` | health + engines + stats | 聚合 |
 | `GET /api/ui/v1/version` | `GET /api/v1/health` + helper `version` 动作 | 并行取，任一侧失败仍 200 |
 | `GET /api/ui/v1/config` | `GET /api/v1/config/effective` | 只读透传（脱敏） |

@@ -40,6 +40,22 @@ def test_engine_check_passthrough(client: TestClient, csrf: str) -> None:
     assert response.json()["engines"][0]["state"] == "available"
 
 
+def test_config_rejects_html_error_page(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """QA S2：probe 回 200 + HTML 时必须 502，不得把 HTML 当 ``data`` 透传给 UI。"""
+
+    fake_probe.non_json_content_type = "text/html; charset=utf-8"
+    response = client.get(f"{API}/config")
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "probe_invalid_response"
+    assert "<!doctype html>" not in response.text
+
+    check = client.post(f"{API}/engines/zeek/check", headers={CSRF_HEADER: csrf})
+    assert check.status_code == 502
+    assert check.json()["error"]["code"] == "probe_invalid_response"
+
+
 def test_p1_routes_probe_down(client: TestClient, csrf: str, fake_probe: FakeProbe) -> None:
     fake_probe.down = True
     for method, path in (("GET", "config"), ("POST", "engines/zeek/check")):

@@ -9,7 +9,8 @@
 - 子进程在**返回响应之前**启动：起不来就是 503，绝不先 200 再报错。
 - 每轮循环检查客户端是否已断开；断开即收尾，不留跟随 journald 的孤儿进程。
 - 收尾一律 terminate → 等 2s → kill；即使收尾协程已被取消，定时器兜底也会落刀。
-- 运行中非 0 退出发一条 ``event: error`` 再关闭，不静默断流。
+- 运行中非 0 退出或 stdout 读错误（管道断开、单行超上限）发一条 ``event: error``
+  再关闭，不静默断流；真正的 EOF / 正常退出仍然安静结束。
 - 坏 JSON 行跳过而不是断流：journalctl 偶发夹杂非 JSON 行，不能因此让日志页黑屏。
 """
 
@@ -20,6 +21,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 from manger.errors import error_body
@@ -64,6 +66,18 @@ PING_FRAME = ": ping\n\n"
 """SSE 注释帧：EventSource 忽略它，但能让代理/防火墙看到连接活着。"""
 
 ERROR_EVENT = "error"
+
+
+@dataclass(frozen=True, slots=True)
+class ReadFailure:
+    """stdout 读错误（不是 EOF）：管道坏了，或单行超过 ``STREAM_BUFFER_LIMIT``。
+
+    以前这两种异常被当成 EOF 处理：流安静地结束，前端只看到「日志停了」，
+    运维也拿不到任何信号（QA S3）。现在把它作为队列里的一项送到消费者，
+    由消费者发 ``event: error``（``logs_unavailable``）后收流。
+    """
+
+    message: str
 
 
 class JournalProcess(Protocol):
@@ -175,7 +189,9 @@ class JournalStream:
             await self.aclose()
             raise JournalUnavailable("journalctl stdout is not available")
 
-        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=STDOUT_QUEUE_MAX)
+        queue: asyncio.Queue[str | ReadFailure | None] = asyncio.Queue(
+            maxsize=STDOUT_QUEUE_MAX
+        )
         pumps: list[asyncio.Task[None]] = [
             asyncio.create_task(
                 self._pump_stdout(stdout, queue), name="manger-journal-stdout"
@@ -200,6 +216,11 @@ class JournalStream:
                     continue
                 if line is None:
                     break
+                if isinstance(line, ReadFailure):
+                    # 读错误不是 EOF：先发一帧错误再收流，UI 才能区分「没新日志」和「流坏了」。
+                    logger.warning("closing journal stream: %s", line.message)
+                    yield error_frame(line.message)
+                    return
                 entry = parse_record_line(line, self.unit)
                 if entry is None or not self._accept(entry):
                     continue
@@ -241,14 +262,30 @@ class JournalStream:
     async def _pump_stdout(
         self,
         stdout: asyncio.StreamReader,
-        queue: asyncio.Queue[str | None],
+        queue: asyncio.Queue[str | ReadFailure | None],
     ) -> None:
         while True:
             try:
                 raw = await stdout.readline()
-            except (OSError, ValueError):  # 管道被对端关掉：等同 EOF
-                logger.warning("journalctl stdout read failed; treating as EOF", exc_info=True)
-                raw = b""
+            except ValueError as exc:
+                # StreamReader 在行长超过 limit 时抛 LimitOverrunError（ValueError 子类）：
+                # 这一行读不完整，剩下的字节流也无法再对齐，只能报错收流。
+                await queue.put(
+                    ReadFailure(
+                        "journalctl stdout line exceeded the "
+                        f"{STREAM_BUFFER_LIMIT}-byte buffer limit: {exc}"
+                    )
+                )
+                return
+            except OSError as exc:
+                # 管道被对端异常关掉/读失败：这也不是 EOF，必须让用户看到原因。
+                await queue.put(
+                    ReadFailure(
+                        "journalctl stdout read failed: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                )
+                return
             if not raw:
                 break
             await queue.put(raw.decode("utf-8", errors="replace"))

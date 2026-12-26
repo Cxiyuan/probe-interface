@@ -18,6 +18,9 @@ GOOD_RULE: dict[str, Any] = {
     "proto": "tcp",
 }
 
+# 与 ``manger.routes.rules.RULE_FIELDS`` 同源：导入只允许（剥离只读字段后）这四个键。
+RULE_FIELDS = ("src_ip", "dst_ip", "dst_port", "proto")
+
 
 def _create(client: TestClient, csrf: str, body: dict[str, Any]) -> dict[str, Any]:
     response = client.post(f"{API}/rules", json=body, headers={CSRF_HEADER: csrf})
@@ -267,6 +270,130 @@ def test_import_partial_failure(client: TestClient, csrf: str) -> None:
     assert payload["results"][1]["error"]["code"] == "invalid_argument"
 
 
+def test_import_still_rejects_unknown_fields_beside_read_only_ones(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """只读字段被剥离，但**不**顺带放过其它未知字段（白名单仍生效）。"""
+
+    fake_probe.clear()
+    exported_shape = {
+        **GOOD_RULE,
+        "id": 9,
+        "created_at": "2024-01-01T00:00:00Z",
+        "updated_at": "2024-01-01T00:00:00Z",
+        "evil": True,
+    }
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": [exported_shape]},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 400
+    detail = response.json()["error"]["detail"]
+    assert detail["index"] == 0
+    # 只读字段不再算未知字段，只剩真正的入侵字段被打红。
+    assert detail["unknown"] == ["evil"]
+    assert detail["missing"] == []
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+# ---- QA S1：导出的文件必须能原样回灌（round-trip）----
+
+
+def _exported_document(client: TestClient, csrf: str) -> dict[str, Any]:
+    created = _create(client, csrf, GOOD_RULE)
+    _create(client, csrf, {**GOOD_RULE, "dst_ip": "any", "dst_port": "any", "proto": "udp"})
+    response = client.get(f"{API}/rules/export")
+    assert response.status_code == 200, response.text
+    document = json.loads(response.text)
+    # 导出文件确实带着三个只读字段（这正是 QA S1 报的冲突源）。
+    assert len(document["rules"]) >= 2
+    for item in document["rules"]:
+        assert set(item) == {
+            "id",
+            "src_ip",
+            "dst_ip",
+            "dst_port",
+            "proto",
+            "created_at",
+            "updated_at",
+        }
+        assert isinstance(item["id"], int)
+    assert created["id"] in [item["id"] for item in document["rules"]]
+    return document
+
+
+def test_import_dry_run_accepts_export_document(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """导出文件的 ``rules``（含 ``id/created_at/updated_at``）→ dry_run 必须 200。"""
+
+    document = _exported_document(client, csrf)
+    fake_probe.clear()
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": document["rules"], "dry_run": True},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["dry_run"] is True
+    assert payload["count"] == len(document["rules"])
+    assert payload["validation"] == "shape_only"
+    assert payload["results"] == [
+        {"index": index, "ok": True, "shape_ok": True}
+        for index in range(len(document["rules"]))
+    ]
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_import_dry_run_accepts_the_whole_export_file(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """整个导出文件（``schema/exported_at/count/rules``）也能直接当导入体。"""
+
+    document = _exported_document(client, csrf)
+    fake_probe.clear()
+    response = client.post(
+        f"{API}/rules/import",
+        json={**document, "dry_run": True},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["count"] == len(document["rules"])
+    assert payload["validation"] == "shape_only"
+    assert fake_probe.calls("POST", "/api/v1/filters") == []
+
+
+def test_import_round_trips_export_document(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """正式导入导出的文件：全部成功，且 probe 只收到四字段（无 ``id``/时间戳）。"""
+
+    document = _exported_document(client, csrf)
+    fake_probe.clear()
+    response = client.post(
+        f"{API}/rules/import",
+        json={"rules": document["rules"], "dry_run": False},
+        headers={CSRF_HEADER: csrf},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["created"] == len(document["rules"])
+    assert payload["failed"] == 0
+    assert "validation" not in payload
+    assert all(item["ok"] is True for item in payload["results"])
+
+    sent = fake_probe.calls("POST", "/api/v1/filters")
+    assert len(sent) == len(document["rules"])
+    for request, exported in zip(sent, document["rules"], strict=True):
+        body = json.loads(request.content)
+        # 只读字段不下发：键集合严格是写契约的四字段。
+        assert set(body) == set(RULE_FIELDS)
+        assert body == {field: exported[field] for field in RULE_FIELDS}
+
+
 # ---- QA P1：probe 的 rules 不是数组时不得静默导空 ----
 
 
@@ -291,6 +418,19 @@ def test_list_rules_rejects_non_list(
     error = response.json()["error"]
     assert error["code"] == "probe_invalid_response"
     assert error["detail"] == {"upstream_field": "rules", "expected": "list"}
+
+
+def test_list_rules_rejects_non_json_probe_response(
+    client: TestClient, csrf: str, fake_probe: FakeProbe
+) -> None:
+    """QA S2：probe 回 200 + HTML 页面时 ``GET /rules`` 同样 502，不兜底成空列表。"""
+
+    fake_probe.non_json_content_type = "text/html; charset=utf-8"
+    for path in ("rules", "rules/export"):
+        response = client.get(f"{API}/{path}")
+        assert response.status_code == 502, path
+        assert response.json()["error"]["code"] == "probe_invalid_response"
+        assert "<!doctype html>" not in response.text
 
 
 @pytest.mark.parametrize(

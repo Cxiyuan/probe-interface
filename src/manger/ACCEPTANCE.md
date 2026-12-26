@@ -13,16 +13,27 @@
 ## 当前实测（随 CI 更新）
 
 - `manger` workflow 全绿：`ruff` / `mypy` / `compileall` / `--check` 冒烟 / `pytest`。
-- **当前（W25，PR #122，head `ca31e25`，2026-12-26）**：413 个测试通过，总覆盖率
-  94.30%（2718 行 / 155 未覆盖，`--cov` 显示 94%；门禁 65%）。`manger/routes/config.py`
-  （165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，含 `VersionResponse` 及
-  四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、`routes/auth.py` 为 100%；
-  `routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、`routes/overview.py` 97%、
-  `routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
+- **当前（W31 QA S1/S2/S3，PR #132，代码 head `b4ba773`，2026-12-26）**：478 个测试通过
+  （+4，S1 round-trip），总覆盖率 94.71%（2857 行 / 151 未覆盖；门禁 65%）。证据：run
+  51941159083（push）与 51941164310（pull_request），`ruff`/`mypy`/`compileall`/`--check` 全过。
+  本批：S1 导出→导入 round-trip（AC-108：`import` 接受并剥离
+  `id/created_at/updated_at`）、S2 非 JSON 200 fail-closed（AC-98 改写，8 条已登记端点均要求
+  JSON）、日志流读错误帧（AC-106）、capabilities 按 helper socket 动态（AC-107）。
+  `ui` workflow：`ui-ci` 与 **`openapi-contract` 绿**（BFF schema 未变），`ui-real-bff` 的
+  「无 helper」用例 **已知红**——它仍期待配置编辑器可编辑，而 `edit_config.available=false` 时
+  UI 按能力表置只读（见 `UI.md` 能力门禁；本 PR 按纪律不改 `ui/`，由下一个 UI PR 同步
+  `ui/e2e-real/real-bff.spec.ts`）。
+- 上一批（W31 QA S2/S3，head `3fce713`）：474 个测试 / 94.71%，run 51938140514（push）/
+  51938169956（PR）；再上一批（W28，PR #126，head `2aa948a`）：460 个测试 / 94.58%，run
+  51917867132（push）/ 51917871997（PR）；W30 只改 `ui/`，`manger` 计数不变。再上一批：
+  W25（PR #122，head `ca31e25`）：413 个测试，总覆盖率 94.30%（2718 行 / 155 未覆盖）。
+  `manger/routes/config.py`（165 行，含脱敏 token 防护）、`manger/schemas.py`（256 行，
+  含 `VersionResponse` 及四个嵌套模型）、`routes/audit.py`、`routes/logs.py`、
+  `routes/auth.py` 为 100%；`routes/system.py` 97%（`GET /version`，2 行防御分支未覆盖）、
+  `routes/overview.py` 97%、`routes/rules.py` 96%、`helper_client.py` 95%、`store.py` 98%。
   证据：run 51908900555（push）与 51908906661（pull_request），head `ca31e25`；
   含 contract-v1.5.0 测试契约、`GET /version`（AC-94）、脱敏 token 防护（AC-95）。
-  `ui` workflow：`ui-ci` 与 `ui-real-bff` 绿，`openapi-contract` 因新增 `/version`
-  **已知红**（本 PR 按纪律不改 `ui/`；`schema.d.ts` 由下一个 UI PR 同批
+  当时 `openapi-contract` 因新增 `/version` 已知红（`schema.d.ts` 由下一个 UI PR 同批
   `npm run sync:openapi` 同步，详见 TASKS T-45）。
 - 上一批：W24 审计收紧 run 51831825980 / 51831906642（389 tests / 94.18%，head `05b7ccc`，
   PR #115）、W18 审计 run 51806612297 / 51806618800（349 tests，PR #104）、
@@ -240,7 +251,7 @@
 | AC-95 | probe `config/effective` 的脱敏值 `api.token="<redacted>"` **不得原样回存/校验/应用**：`PUT /config/draft`、`POST /config/validate`（content 或 revision）、`POST /config/apply`（草稿）在解析 JSON 后一律 `400 invalid_draft`，message 含 `<redacted>` 并提示重新输入真 token 或删除该字段；这三条路径都不得落库、不得调用 helper（升级前存下的脱敏草稿同样在校验/应用时被拦）；其它 token（含真实 token）不受影响，草稿仍可保存/校验/应用 | `tests/test_config_routes.py::test_save_draft_rejects_redacted_token`、`test_validate_rejects_redacted_token_by_content`、`test_validate_rejects_redacted_token_in_existing_draft`、`test_apply_rejects_redacted_token_in_draft`、`test_non_redacted_token_is_still_accepted` |
 | AC-96 | contract-v1.5.0 的 health 透传：`GET /overview` 的 `probe.health.business` 与 `probe.health.modules` 与 probe 响应逐键一致（BFF 不重命名、不补默认值、不建模模块内部字段）；fixture 同时覆盖 v1.5.0（含 `business`/`spool`/`modules`）与只有旧字段的 v1.4.0 health，后者仍原样透传（不因缺字段 500） | `tests/test_overview.py::test_overview_healthy`、`test_overview_legacy_v14_health_still_passes_through`、`test_stats_passthrough_shape` |
 | AC-97 | 历史窗口不再静默截断：`GET /stats/history` 在窗口内样本数 `n > 5000` 时按 `stride = ceil(n/5000)` **等距降采样**（第 0 条起每 stride 条一条，**恒保留最后一条**），响应新增 `sampled: bool` 与 `stride: int`（`count` 仍是本次返回条数、`retention_s` 语义不变）；`sampled=false`/`stride=1` 表示没有丢点。落库与内存回退两条路径同口径；`store.list_samples(..., stride=k)` 用窗口函数取 `rn % k = 0 OR rn = total-1`，`store.count_samples_since(from_ms)` 给出降采样前的真实条数。24h（17280 条 → stride 4）与 7d（120960 条 → stride 25）两个窗口都覆盖，首尾样本必须保留 | `tests/test_sampler.py::test_history_downsamples_24h_and_7d_windows`、`test_history_small_window_is_not_marked_sampled`、`test_downsample_keeps_first_and_last`、`test_stride_for_rounds_up`、`test_history_memory_window_is_downsampled_too`、`tests/test_store.py::test_count_and_stride_listing`、`tests/test_overview.py::test_history_reports_sampling`、`test_history_marks_not_sampled_when_small` |
-| AC-98 | 上游不可信响应不得当成功：`ProbeClient.call()` 遇到响应体被 `MANGER_MAX_UPSTREAM_BODY` 截断，或声明 `content-type: application/json` 却解析不出 JSON（含超长整数等 `ValueError`）时抛 `ProbeError(502, "probe_invalid_response")`（冻结错误码，message 不带上游正文）；非 JSON content-type 仍保留 `raw` 摘要。所有透传端点因此回 `502 probe_invalid_response`，`GET /overview` 仍 200 但 `probe.available=false`、`probe.error.code=probe_invalid_response`、三个 data 段为 `null`，`/version` 的 `probe.reachable=false` 同理 | `tests/test_probe_client.py::test_broken_json_raises_probe_invalid_response`、`test_truncated_body_raises_probe_invalid_response`、`test_truncated_text_body_also_raises`、`test_json_content_type_with_charset_is_parsed`、`test_non_json_body_is_summarized`、`tests/test_overview.py::test_overview_marks_invalid_probe_response_unavailable`、`test_stats_invalid_probe_response_is_502` |
+| AC-98 | 上游不可信响应不得当成功：`ProbeClient.call()` 遇到响应体被 `MANGER_MAX_UPSTREAM_BODY` 截断、`content-type` 不是 JSON（含缺失头、`text/plain`、`text/html`）、或声明 JSON 却解析不出 JSON（含非法 UTF-8、超长整数、嵌套过深）时抛 `ProbeError(502, "probe_invalid_response")`（冻结错误码；message 不带上游正文，非 JSON 时只回显 content-type 头），**没有任何 `{"raw": …}` 降级**（W31 QA S2 收紧；旧版本对非 JSON content-type 保留 raw 摘要，会被 `safe_get` 当 `available=true`、被 `/config` 透传成 `data`）。已登记端点（`/api/v1/health`、`/engines`、`/stats`、`/config/effective`、`/engines/zeek/check`、`/filters`、`/filters/delete`、`/filters/{id}`）在 probe 侧全部走 `write_json`（`src/modules/api/api_module.cpp`，连 401/404/405 的错误封套也是 `application/json`），**不存在合法的非 JSON 200**，因此全部 fail-closed。所有透传端点因此回 `502 probe_invalid_response`，`GET /overview` 仍 200 但 `probe.available=false`、`probe.error.code=probe_invalid_response`、三个 data 段为 `null`，`/version` 的 `probe.reachable=false` 同理 | `tests/test_probe_client.py::test_broken_json_raises_probe_invalid_response`、`test_truncated_body_raises_probe_invalid_response`、`test_truncated_text_body_also_raises`、`test_json_content_type_with_charset_is_parsed`、`test_non_json_content_type_raises_probe_invalid_response`（3 case）、`test_missing_content_type_raises_probe_invalid_response`、`test_invalid_utf8_json_body_raises_probe_invalid_response`、`test_json_array_body_is_still_accepted`、`tests/test_overview.py::test_overview_marks_invalid_probe_response_unavailable`、`test_overview_marks_non_json_probe_response_unavailable`、`test_stats_invalid_probe_response_is_502`、`test_stats_non_json_probe_response_is_502`、`tests/test_p1_routes.py::test_config_rejects_html_error_page`、`tests/test_rules.py::test_list_rules_rejects_non_json_probe_response` |
 | AC-99 | probe 的 `rules` 必须是数组：`GET /rules` 与 `GET /rules/export` 在 `rules` 不是 list（对象/字符串/null/缺失）时回 `502 probe_invalid_response`（`detail={upstream_field:"rules", expected:"list"}`），**不得**用 `count=0`/空数组兜底（导出文件会让用户误以为规则被清空）；正常数组仍原样透传（`count` 与 `rules` 不变） | `tests/test_rules.py::test_list_rules_rejects_non_list`、`test_export_rejects_non_list`、`test_list_rules_still_passes_through_a_list` |
 | AC-100 | 改口令与清会话是**单事务**：`store.rotate_password(encoded)` 在一个事务里写 `password_hash` + `DELETE FROM sessions` 并返回吊销数；路由 `POST /settings/password` 只用这个方法，任一步失败整体回滚（旧口令 + 旧会话保持原样），异常上抛成 `500 internal_error`，不返回 `sessions_revoked`、不下发新会话 Cookie | `tests/test_store.py::test_rotate_password_updates_hash_and_revokes_sessions`、`test_rotate_password_rolls_back_when_session_delete_fails`、`tests/test_settings_api.py::test_change_password_failure_keeps_old_credentials`、`test_change_password_rotates_sessions` |
 | AC-101 | 审计动态正则按真实路由参数形状收紧：`AUDIT_RULES_ITEM` 只匹配 `/rules/[0-9]+`，`AUDIT_CONFIG_ROLLBACK` 只匹配 `/config/revisions/[0-9a-f]{64}/rollback`；`PUT/DELETE /rules/foo`、`/rules/7abc`、`/rules/-1`、`POST /config/revisions/foo/rollback`、`…/abc/rollback`、63/65 位、大写 hex、非 hex 一律 `audit_action=None`（不落库），形状正确的仍记 `rules.update`/`rules.delete`/`config.rollback` | `tests/test_audit.py::test_audit_action_mapping`、`test_unregistered_write_subpaths_are_not_audited` |
@@ -248,3 +259,19 @@
 | AC-103 | `POST /settings/password` 挂 `response_model=ChangePasswordResponse`（`SessionResponse` 全部字段 + `sessions_revoked: int`），OpenAPI 2xx 是 `$ref` → `components.schemas.ChangePasswordResponse`，并纳入 `test_openapi_models_more.py::OWN_ENDPOINTS` 门禁；响应体字段不变（仍是会话字段 + `sessions_revoked`） | `tests/test_openapi_models_more.py::test_own_endpoints_use_named_response_models`、`test_models_declared_in_components`、`tests/test_settings_api.py::test_change_password_response_is_a_named_model` |
 | AC-104 | 配置正文的 JSON 解析统一捕获 `ValueError`：`NaN`/`Infinity`/`-Infinity`（`json.loads(parse_constant=…)` 拒绝）与超长整数（`int` 转换上限）以及 `1e400` 这类溢出成 `inf` 的浮点（`json.dumps(allow_nan=False)` 兜底）在 `PUT /config/draft`、`POST /config/validate`（content 或 revision）、`POST /config/apply` 都是 `400 invalid_draft`（不落库、不调 helper、不 500）；普通 JSON 语法错仍归 probe 判（`200 + valid=false`） | `tests/test_config_routes.py::test_save_draft_rejects_non_json_numbers`、`test_validate_rejects_non_json_numbers_by_content`、`test_validate_leaves_plain_syntax_errors_to_probe`、`test_save_draft_rejects_invalid_content` |
 | AC-105 | SSE 流内的会话生命周期：`GET /logs/stream` 建流后按 `SESSION_RECHECK_S=60s` 复查会话是否仍有效（`lookup_session`；查库失败按失效处理），失效发 `event: error`（`code="unauthenticated"`）并结束流，不再向已登出的浏览器推日志；单条流最长 `MAX_STREAM_LIFETIME_S=30min`，到期发 `event: error`（`code="stream_expired"`，新冻结码）后关闭。两种结束都照常归还并发名额，OpenAPI 的 200 描述同步写明；`StreamWatchdog` 的时间/会话判定可注入，短 TTL 用例不等待 | `tests/test_logs.py::test_logs_stream_ends_when_session_is_revoked`、`test_logs_stream_ends_at_max_lifetime`、`test_stream_watchdog_rechecks_at_interval`、`test_stream_watchdog_reports_expiry_codes`、`test_logs_stream_returns_sse`、`tests/test_openapi_models_more.py::test_logs_stream_is_documented_as_sse` |
+
+## T. W31 BFF QA 收尾（导出→导入 round-trip / 非 JSON 200 / 日志读错误 / 能力矩阵动态）
+
+背景：QA S1 发现 `GET /rules/export` 每条规则带 `id/created_at/updated_at`，`POST /rules/import`
+把它们当未知字段 `400 invalid_import`，于是「导出 → 导入」100% 失败（AC-108）。QA S2 发现
+`ProbeClient.call()` 对非 JSON 的 200 仍返回 `{"raw": …}`，`safe_get`
+会判 `available=true`（概览假在线）、`/config` 会把一张 HTML 页透传成 `data`；AC-98 已在
+本批收紧为「已登记端点统一要求 JSON」（见上）。S3 两项：SSE 日志流的 stdout 读错误被当成
+EOF 静默收流；`/settings` 的 `edit_config`/`apply_config`/`restart_probe` 恒为
+`available=true`，helper 没装/没启时 UI 仍显示可点。
+
+| 编号 | 验收标准 | 自动化 |
+| --- | --- | --- |
+| AC-106 | SSE 日志流区分「stdout 读错误」与「EOF」：`JournalStream` 的 `readline()` 抛 `OSError`（管道断开/读失败）或 `ValueError`（单行超过 `STREAM_BUFFER_LIMIT=1MiB`，`LimitOverrunError` 包装）时不再当成 EOF，而是向队列投递 `ReadFailure`，消费者在已读到的日志之后发**一帧** `event: error`（`code="logs_unavailable"`，message 含错误类型与原因；超限时含 `buffer limit`）然后结束流；真正的 EOF/正常退出仍然安静结束（不发 error 帧），非 0 退出的既有 `event: error` 不变；两种情况都照常 terminate→kill 回收 journalctl，不留孤儿进程 | `tests/test_journal_stream.py::test_stdout_read_error_emits_error_event`、`test_stdout_line_over_buffer_limit_is_reported_not_eof`、`test_nonzero_exit_emits_error_event`、`test_clean_exit_emits_no_error_event` |
+| AC-107 | `GET /settings` 的 `capabilities` 中 helper 三项（`edit_config`/`apply_config`/`restart_probe`）按部署状态**动态**计算，结构与字段集合不变（`id`/`available`/`path`/`requires`，`path` 恒有值）：`MANGER_HELPER_SOCKET` 不存在（含崩溃后残留的普通文件）→ `available=false` 且 `requires="MANGER_HELPER_SOCKET (root helper socket is missing or not a socket)"`；socket 真挂着 → `available=true`，`edit_config`/`apply_config` 的 `requires=null`，`restart_probe` 的 `requires="HELPER_ALLOW_RESTART"`（重启的具体开关仍由 helper 表达：关闭时回 `501 unsupported`）；判定只做 `stat().S_ISSOCK`，不在读路径上建连接（helper 卡死不会拖慢 `/settings`），活性仍由调用时的 `503 helper_unavailable` 表达 | `tests/test_settings_api.py::test_settings_capability_matrix`、`test_helper_capabilities_are_available_when_socket_exists`、`test_helper_capabilities_ignore_a_stale_regular_file`、`test_capabilities_for_only_rewrites_helper_entries` |
+| AC-108 | 导出→导入 round-trip 必须成功：`POST /rules/import` 的每条规则允许并**剥离**只读字段 `id/created_at/updated_at`（它们只出现在 `GET /rules/export` 的文件里），**不**下发给 probe（probe 的 `parse_rule_input` 只认 `src_ip/dst_ip/dst_port/proto`，多键即 400 unknown field）；把导出文件的 `rules` 回灌 `dry_run=true` 与正式导入均 200——dry_run 仍是 `validation="shape_only"` + 逐条 `shape_ok=true` 且不调 probe，正式导入 `created` = 文件条数、`failed=0`，每个 probe 写请求的 JSON 键集合严格是 `{src_ip,dst_ip,dst_port,proto}` 且值与原规则逐字段相同；整个导出文件（含顶层 `schema/exported_at/count`）直接当导入体也接受（顶层额外键被忽略）。只读字段是唯一豁免：混进其它未知字段仍然 `400 invalid_import`，`detail.unknown` 只列真正的入侵字段（不含 `id/created_at/updated_at`） | `tests/test_rules.py::test_import_round_trips_export_document`、`test_import_dry_run_accepts_export_document`、`test_import_dry_run_accepts_the_whole_export_file`、`test_import_still_rejects_unknown_fields_beside_read_only_ones` |

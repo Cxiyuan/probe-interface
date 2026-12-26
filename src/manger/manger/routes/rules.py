@@ -3,6 +3,8 @@
 写操作必须经 probe（它串行化写库并原子替换内存快照），BFF 不碰 filters.db。
 probe 的响应用不清时（``rules`` 不是数组）一律 502 ``probe_invalid_response``：
 与 ``GET /rules`` 一样，导出也不得用 ``count=0`` 掩盖上游契约破裂（QA P1）。
+导入接受导出文件自带的只读字段（``id``/``created_at``/``updated_at``）但**剥离**，
+保证「导出 → 导入」round-trip 成功（QA S1）。
 """
 
 from __future__ import annotations
@@ -32,11 +34,19 @@ router = APIRouter(
 )
 
 RULE_FIELDS = ("src_ip", "dst_ip", "dst_port", "proto")
+# 导出文件里每条规则都带着 probe 分配的只读字段。导入时必须**接受并剥离**它们：
+# probe 的 ``parse_rule_input``（``src/modules/api/api_module.cpp``）只认上面的
+# ``RULE_FIELDS``，多一个键就 ``400 invalid_argument``（unknown field）。把导出文件
+# 回灌时若这三个字段算「未知字段」，导出→导入 100% 失败（W31 QA S1）。只读字段只
+# 在 BFF 内部被丢掉，绝不发给 probe。
+READ_ONLY_FIELDS = ("id", "created_at", "updated_at")
 ALLOWED_QUERY = ("id", "src_ip", "dst_ip", "dst_port", "proto")
 EXPORT_SCHEMA = "probe.rules/v1"
 
 
 class ImportBody(BaseModel):
+    # 顶层只看 ``rules``/``dry_run``：多给的键（导出文件的 ``schema``/``exported_at``/
+    # ``count``）按 pydantic 默认忽略，所以整个 ``/rules/export`` 文件也能直接当导入体。
     rules: list[Any]
     dry_run: bool = False
 
@@ -46,11 +56,18 @@ class DeleteBody(BaseModel):
 
 
 def _validate_rule(item: Any, index: int) -> dict[str, Any]:
+    """校验单条规则并**只**回写字段（``RULE_FIELDS``）。
+
+    ``READ_ONLY_FIELDS``（``id``/``created_at``/``updated_at``）是导出文件自带的只读
+    字段，接受但剥离；其余未知字段仍然 400 ``invalid_import``。因此回灌 ``/rules/export``
+    的 ``rules`` 是幂等的：probe 收到的永远是四字段的写请求。
+    """
+
     if not isinstance(item, dict):
         raise ApiError(
             400, "invalid_import", "each rule must be an object", detail={"index": index}
         )
-    unknown = sorted(set(item) - set(RULE_FIELDS))
+    unknown = sorted(set(item) - set(RULE_FIELDS) - set(READ_ONLY_FIELDS))
     missing = [field for field in RULE_FIELDS if field not in item]
     if unknown or missing:
         raise ApiError(
@@ -75,7 +92,7 @@ def _validate_rule(item: Any, index: int) -> dict[str, Any]:
             "dst_port must be an integer or a string",
             detail={"index": index, "field": "dst_port"},
         )
-    return dict(item)
+    return {field: item[field] for field in RULE_FIELDS}
 
 
 def _probe_rules(payload: Mapping[str, Any]) -> list[Any]:

@@ -276,6 +276,9 @@ class FakeProbe:
         self.health_payload: dict[str, Any] = HEALTH_PAYLOAD
         # 返回 200 + ``application/json`` 但正文不是 JSON（QA P1：截断/坏 JSON 不能当成功）。
         self.invalid_json = False
+        # 返回 200 但 content-type 不是 JSON（反代/门户错误页的真实形状）。
+        # QA S2：这种响应不得被当 ``available=true`` 的数据源，也不得被透传成 data。
+        self.non_json_content_type: str | None = None
         # 覆盖 ``GET /api/v1/filters`` 的整个响应（QA P1：``rules`` 不是 list 时不得兜底空）。
         self.filters_payload: dict[str, Any] | None = None
 
@@ -298,6 +301,12 @@ class FakeProbe:
                 200,
                 content=b'{"rules": [',
                 headers={"content-type": "application/json"},
+            )
+        if self.non_json_content_type is not None:
+            return httpx.Response(
+                200,
+                content=b"<!doctype html><title>probe login</title>",
+                headers={"content-type": self.non_json_content_type},
             )
         path = request.url.path
         if path == "/api/v1/health":

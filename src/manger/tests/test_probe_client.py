@@ -84,15 +84,76 @@ def test_connect_error_maps_to_502() -> None:
     assert caught.value.code == "probe_unreachable"
 
 
-def test_non_json_body_is_summarized() -> None:
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        ("text/plain", b"plain text"),
+        # 反代/门户的错误页：最常见的一类“200 但不是 probe 的 JSON”。
+        ("text/html; charset=utf-8", b"<!doctype html><title>502</title>"),
+        ("application/octet-stream", b"\x00\x01"),
+    ],
+)
+def test_non_json_content_type_raises_probe_invalid_response(
+    content_type: str, body: bytes
+) -> None:
+    """非 JSON content-type 同样 fail-closed：不再包成 ``{"raw": ...}`` 当成功。"""
+
+    client = _client(
+        _sync_handler(httpx.Response(200, content=body, headers={"content-type": content_type}))
+    )
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_invalid_response"
+    # message 只说清坏了哪一环（content-type 是协议头，不是正文），不带正文。
+    assert "non-JSON content-type" in caught.value.message
+    assert body.decode("latin-1") not in caught.value.message
+
+
+def test_missing_content_type_raises_probe_invalid_response() -> None:
+    """没有 content-type 也是非 JSON：已登记端点必须声明 ``application/json``。"""
+
+    client = _client(_sync_handler(httpx.Response(200, content=b'{"status": "ok"}')))
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_invalid_response"
+    assert "<missing>" in caught.value.message
+
+
+def test_invalid_utf8_json_body_raises_probe_invalid_response() -> None:
+    """``application/json`` + 非法 UTF-8：解码失败也是不可信响应，不是 500。"""
+
     client = _client(
         _sync_handler(
-            httpx.Response(200, content=b"plain text", headers={"content-type": "text/plain"})
+            httpx.Response(
+                200,
+                content=b'{"message": "\xff\xfe"}',
+                headers={"content-type": "application/json"},
+            )
+        )
+    )
+    with pytest.raises(ProbeError) as caught:
+        asyncio.run(client.call("GET", "/api/v1/health"))
+    assert caught.value.status_code == 502
+    assert caught.value.code == "probe_invalid_response"
+
+
+def test_json_array_body_is_still_accepted() -> None:
+    """fail-closed 只针对“不是 JSON”：合法 JSON 数组原样返回（不包 dict）。"""
+
+    client = _client(
+        _sync_handler(
+            httpx.Response(
+                200,
+                content=b"[1, 2]",
+                headers={"content-type": "application/json"},
+            )
         )
     )
     result = asyncio.run(client.call("GET", "/api/v1/health"))
     assert result.status == 200
-    assert result.body == {"raw": "plain text"}
+    assert result.body == [1, 2]
 
 
 def test_broken_json_raises_probe_invalid_response() -> None:
@@ -152,7 +213,7 @@ def test_truncated_body_raises_probe_invalid_response() -> None:
 
 
 def test_truncated_text_body_also_raises() -> None:
-    """非 JSON content-type 被截断同样不可信：截断优先于 ``raw`` 降级。"""
+    """非 JSON content-type 被截断同样不可信：截断检查先于 content-type 判定。"""
 
     client = _client(
         _sync_handler(

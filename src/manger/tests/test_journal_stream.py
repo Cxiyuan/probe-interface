@@ -102,6 +102,21 @@ class StubbornProcess(FakeProcess):
         return self.returncode
 
 
+class BrokenStdout(asyncio.StreamReader):
+    """``readline`` 直接抛错的假 stdout（QA S3：读错误不是 EOF）。"""
+
+    def __init__(self, *, error: BaseException, prefix: bytes = b"") -> None:
+        super().__init__()
+        self._prefix = prefix
+        self._error = error
+
+    async def readline(self) -> bytes:
+        if self._prefix:
+            data, self._prefix = self._prefix, b""
+            return data
+        raise self._error
+
+
 def make_stream(
     process: FakeProcess,
     *,
@@ -135,6 +150,17 @@ def _payload(frame: str) -> dict[str, Any]:
     parsed = json.loads(frame[len("data: ") :])
     assert isinstance(parsed, dict)
     return parsed
+
+
+def _error_payload(frame: str) -> dict[str, Any]:
+    """解一帧 ``event: error``：封套是 ``{"error": {code, message}}``。"""
+
+    assert frame.startswith("event: error\ndata: "), frame
+    parsed = json.loads(frame.split("data: ", 1)[1])
+    assert isinstance(parsed, dict)
+    error = parsed["error"]
+    assert isinstance(error, dict)
+    return error
 
 
 def test_frames_are_sse_data_lines() -> None:
@@ -273,6 +299,50 @@ def test_aclose_escalates_to_sigkill(monkeypatch: pytest.MonkeyPatch) -> None:
     assert process.terminated == 1
     assert process.killed == 1
     assert process.returncode == -9
+
+
+def test_stdout_read_error_emits_error_event() -> None:
+    """QA S3：``readline`` 抛 OSError 是读错误，不是 EOF——先发 error 帧再收流。"""
+
+    async def scenario() -> tuple[list[str], FakeProcess]:
+        stdout = BrokenStdout(
+            prefix=record_line(message="before io error"),
+            error=OSError(5, "Input/output error"),
+        )
+        process = FakeProcess(stdout, running=True)
+        return await _drain(make_stream(process)), process
+
+    frames, process = asyncio.run(scenario())
+
+    # 断开之前已经读到的日志仍然发出去，然后才是一条错误帧。
+    assert len(frames) == 2
+    assert _payload(frames[0])["message"] == "before io error"
+    assert frames[1].startswith("event: error\ndata: ")
+    error = _error_payload(frames[1])
+    assert error["code"] == "logs_unavailable"
+    assert "read failed" in error["message"]
+    assert "Input/output error" in error["message"]
+    # 流结束即收尾：不能留下跟随 journald 的孤儿进程。
+    assert process.terminated == 1
+    assert process.returncode == -15
+
+
+def test_stdout_line_over_buffer_limit_is_reported_not_eof() -> None:
+    """流被单行超限打断也要说清原因（LimitOverrunError 被包成 ValueError）。"""
+
+    async def scenario() -> list[str]:
+        stdout = BrokenStdout(
+            error=ValueError("Separator is not found, and chunk exceed the limit")
+        )
+        return await _drain(make_stream(FakeProcess(stdout)))
+
+    frames = asyncio.run(scenario())
+
+    assert len(frames) == 1
+    assert frames[0].startswith("event: error\ndata: ")
+    error = _error_payload(frames[0])
+    assert error["code"] == "logs_unavailable"
+    assert "buffer limit" in error["message"]
 
 
 def test_nonzero_exit_emits_error_event() -> None:
